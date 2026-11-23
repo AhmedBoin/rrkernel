@@ -28,7 +28,7 @@ unsafe fn adopt_current_task(tcb: *mut TaskControlBlock) -> Result<(), ConfigErr
 unsafe fn create_task(tcb: *mut TaskControlBlock, stack_size: usize) -> Result<(), SpawnError>;
 
 // --- the switch -------------------------------------------------------------
-fn request_switch();                      // switch ASAP + restart the slice
+fn request_switch();                      // switch ASAP (bare metal: never touch the tick timer)
 fn exit_current_task_forever() -> !;      // what a finished task does
 fn idle_forever() -> !;                   // nothing runnable
 unsafe fn on_task_reclaimed(tcb: *mut TaskControlBlock);

@@ -6,10 +6,10 @@
 //! | Cortex-M | here |
 //! |---|---|
 //! | `SysTick` period | `mtime`/`mtimecmp` (CLINT); `timer_hz` = the mtime frequency |
-//! | `SysTick_Handler` sets `PENDSVSET` | `mtvec` trap entry, dispatches on `mcause`: `0x8000_0007` machine timer, `0x8000_0003` machine software (kicks) |
+//! | `SysTick_Handler` sets `PENDSVSET` | `mtvec` trap entry, services whatever `mip` has pending: MTIP machine timer, MSIP machine software (kicks) |
 //! | `PendSV` register save + `sp` swap | 30-word trap frame (28 GPRs + `mepc` + `mstatus`) built on the task's own stack |
 //! | `bx 0xFFFFFFFD` | `csrw mepc/mstatus` from the incoming frame, then `mret` |
-//! | zero `SysTick->VAL` | `mtimecmp = mtime + slice`, rewritten after every switch |
+//! | free-running `SysTick` | `mtimecmp += slice` on every tick (a fixed grid; switches never touch it) |
 //! | `PRIMASK` | `mstatus.MIE`, masked with `csrci`/`csrsi` |
 //! | `PENDSVSET` kick | `CLINT.msip[hart] = 1` (machine software interrupt) |
 //!
@@ -18,7 +18,7 @@
 //! Cortex-M PSP frame. The one place that matters is reclamation: a finished task
 //! cannot free the stack it is standing on, so the assembly swaps `sp` to the
 //! incoming task *first* and only then calls Rust ([`rrkernel_after_switch`]) to
-//! reclaim the outgoing task and restart the slice counter — by which point the
+//! reclaim the outgoing task — by which point the
 //! dying stack is nobody's current stack.
 //!
 //! # Universality
@@ -184,11 +184,34 @@ unsafe fn mtimecmp_write(value: u64) {
     asm!("csrs mie, {}", in(reg) MIE_MTIE, options(nomem, nostack, preserves_flags));
 }
 
-/// Restart the slice counter for whoever runs next: `mtimecmp = mtime + slice`.
+/// The absolute `mtime` at which the next tick is due. Touched only by trap code (interrupts
+/// off) and by `start_timer`/`retune_timer`.
+struct TickGrid(core::cell::UnsafeCell<u64>);
+// SAFETY: single hart, and every access runs with interrupts masked (see above).
+unsafe impl Sync for TickGrid {}
+static NEXT_TICK: TickGrid = TickGrid(core::cell::UnsafeCell::new(0));
+
+/// Start a fresh tick grid at `now + slice`. Only `start_timer` and `retune_timer` do this.
 #[inline]
 unsafe fn rearm_timer() {
     let slice = (*KERNEL.config.get()).slice_cycles as u64;
-    mtimecmp_write(mtime_now().wrapping_add(slice));
+    let due = mtime_now().wrapping_add(slice);
+    *NEXT_TICK.0.get() = due;
+    mtimecmp_write(due);
+}
+
+/// Move the comparator to the next grid point: `mtimecmp += slice`, never `mtime + slice`.
+///
+/// Tick N is therefore due at exactly start + N * slice, whatever switching happened in
+/// between. If the grid has fallen behind (interrupts masked for longer than a slice), the new
+/// comparator is already in the past, MTIP stays pending, and the trap re-enters at once: every
+/// missed tick is still counted, so the kernel clock catches up rather than losing time.
+#[inline]
+unsafe fn advance_tick_grid() {
+    let slice = (*KERNEL.config.get()).slice_cycles as u64;
+    let due = (*NEXT_TICK.0.get()).wrapping_add(slice);
+    *NEXT_TICK.0.get() = due;
+    mtimecmp_write(due);
 }
 
 /// Raise the machine software interrupt, which the trap entry treats exactly
@@ -304,11 +327,23 @@ pub fn current_mepc() -> usize {
 unsafe extern "C" fn rrkernel_trap_switch(mcause: usize) -> *mut TaskControlBlock {
     let mepc = current_mepc();
 
-    if mcause == MCAUSE_SOFT {
+    // Service what is *pending*, not what `mcause` says. The idle loop in `trap_entry`
+    // re-enters here after `wfi` with the `mcause` of the original trap, which no longer says
+    // what woke the core: trusting it either counted a tick on every pass (entered from the
+    // timer, with MTIP still pending: the clock raced ahead) or never serviced the timer at all
+    // (entered from a kick: no tick was ever counted again, so a sleeper never woke).
+    let mip: usize;
+    asm!("csrr {}, mip", out(reg) mip, options(nomem, nostack, preserves_flags));
+
+    // `mip` uses the same bit positions as `mie` (MSIP = 3, MTIP = 7).
+    if mip & MIE_MSIE != 0 {
         // Acknowledge, otherwise the software interrupt re-traps immediately.
         let r = regs();
         write_volatile(r.msip, 0);
-    } else if mcause == MCAUSE_TIMER {
+    }
+    if mip & MIE_MTIE != 0 {
+        // Acknowledges MTIP too, by moving the comparator past `mtime`.
+        advance_tick_grid();
         crate::scheduler::on_tick();
 
         if (*KERNEL.config.get()).measure != crate::tcb::Measure::Off {
@@ -334,8 +369,9 @@ unsafe extern "C" fn rrkernel_trap_switch(mcause: usize) -> *mut TaskControlBloc
     next
 }
 
-/// Runs **after** the switch, i.e. on the incoming task's stack, so it can both
-/// reclaim the outgoing task's memory and restart the slice counter.
+/// Runs **after** the switch, i.e. on the incoming task's stack, so it can
+/// reclaim the outgoing task's memory. It does not touch the timer: the tick grid
+/// is advanced only when a tick is serviced (see [`advance_tick_grid`]).
 #[no_mangle]
 unsafe extern "C" fn rrkernel_after_switch() {
     let measuring = (*KERNEL.config.get()).measure != crate::tcb::Measure::Off;
@@ -350,7 +386,6 @@ unsafe extern "C" fn rrkernel_after_switch() {
     });
 
     crate::scheduler::reclaim_finished_tasks();
-    rearm_timer();
 
     if measuring {
         let dt = mtime_now().saturating_sub(t0);

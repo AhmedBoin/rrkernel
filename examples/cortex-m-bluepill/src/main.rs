@@ -6,8 +6,8 @@
 //! ```
 //!
 //! Everything else is handled for you: the entry point, the kernel's configuration, the
-//! vector-table wiring, the fault and panic handlers, and — because of `log = rtt` — the
-//! RTT terminal, its guard and the log sink.
+//! vector-table wiring and the fault and panic handlers. The RTT terminal is the example's
+//! own business: it is initialized below with `rtt_init_print!` like in any other app.
 
 #![no_std]
 #![no_main]
@@ -22,6 +22,7 @@ const CORE_HZ: u32 = 8_000_000;
 #[rrkernel]
 #[cortex_m_rt::entry]
 fn main() {
+    cortex_m_bluepill::keep_debug_alive_in_sleep();
     // RTT belongs to the example, not to the kernel: the terminal is set up here, and the kernel is
     // only handed a log sink so panics still reach it. Leave these lines out on a board with no probe.
     rtt_target::rtt_init_print!();

@@ -45,9 +45,12 @@
 //! * **Pure round robin.** Every task has identical priority; the only knob is
 //!   the slice, which is set by the user at init (and can be retuned later with
 //!   [`scheduler::set_slice`]).
-//! * **Fixed, full slices.** Every switch re-arms the timer, so a task that
-//!   exits early or a spawn that kicks the scheduler never shortens the next
-//!   task's slice and the period never drifts.
+//! * **A fixed tick grid.** On bare metal (Cortex-M, RISC-V, ARM A/R) the tick
+//!   timer free-runs and no switch ever touches it: tick N fires exactly
+//!   N × slice after start, so the timeline can be computed before the code runs
+//!   and cannot drift. A task switched in between ticks (its predecessor blocked,
+//!   yielded or exited early) counts that partial tick as the first of its quantum.
+//!   The host and Xtensa ports still restart the timer on each switch.
 //! * **O(1) unlink on completion.** `(*prev).next = next; (*next).prev = prev`,
 //!   `active_threads -= 1`, then an immediate context switch. Dead tasks never
 //!   accumulate in the ring, and their stacks are recycled by the deferred-free

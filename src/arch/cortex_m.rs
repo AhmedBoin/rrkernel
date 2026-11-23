@@ -7,9 +7,12 @@
 //!
 //! * the slice is `SysTick->LOAD + 1` core cycles — 1 ms at 168 MHz is exactly
 //!   168 000 cycles, not "about a millisecond";
-//! * `PendSV` restores the next task and the handler then **writes
-//!   `SysTick->VAL = 0`**, which clears `COUNTFLAG` and restarts the counter, so
-//!   every task gets a full slice and the period cannot drift;
+//! * `SysTick` **free-runs**: no switch ever touches it, so tick N fires exactly
+//!   N × slice cycles after `configure`, whatever the tasks do. Quanta are whole
+//!   ticks on that grid, which is what makes the timeline computable before the
+//!   code runs. A task switched in *between* ticks (its predecessor blocked,
+//!   yielded or finished early) starts mid-tick, so its first tick is partial:
+//!   the grid is kept, not the task's start time;
 //! * the switch itself is `stmdb`/`ldmia` of R4–R11 plus `bx 0xFFFFFFFD`, i.e.
 //!   a few dozen cycles (~0.2 µs at 168 MHz), with jitter of a handful of cycles
 //!   unless a higher-priority IRQ is in flight.
@@ -245,6 +248,14 @@ unsafe extern "C" fn rrkernel_schedule_next() -> *mut TaskControlBlock {
 /// 3. **sleep** until an interrupt arrives (`SysTick`, a device IRQ, or a spawn's kick), then
 ///    return so the asm can re-run the switch.
 ///
+/// Unless a debugger is attached (`DHCSR.C_DEBUGEN`, set by a probe and cleared only by a
+/// power-on reset): then it returns without `wfi`, so the idle loop spins. Measured on an
+/// STM32F103C8 with an ST-Link V2: while the core sits in `wfi`, the probe's reads of RAM and
+/// peripherals randomly return zeros, even with `DBGMCU_CR.DBG_SLEEP` set (flash reads stay
+/// correct). probe-rs then never finds the RTT control block, or loses it, and the terminal stays
+/// silent for any program that idles. A board that has not seen a probe since power-on still
+/// sleeps. Under a probe `idle_waits` therefore counts spins, not sleeps.
+///
 /// # Safety
 /// Called only from the `PendSV` idle branch, on the kernel stack.
 #[no_mangle]
@@ -252,7 +263,11 @@ pub unsafe extern "C" fn rrkernel_idle_wait() {
     *KERNEL.idle_waits.get() += 1;
     // SCB->ICSR = PENDSVCLR: write 1 to clear the pending flag we have just serviced.
     core::ptr::write_volatile(0xE000_ED04 as *mut u32, 0x0800_0000);
-    asm!("wfi", options(nomem, nostack, preserves_flags));
+    // DHCSR bit 0 = C_DEBUGEN: a debugger has enabled halting debug since power-on.
+    let dhcsr = core::ptr::read_volatile(0xE000_EDF0 as *const u32);
+    if dhcsr & 1 == 0 {
+        asm!("wfi", options(nomem, nostack, preserves_flags));
+    }
 }
 
 /// Number of times the switch path found nothing runnable and went to its idle wait.
@@ -272,8 +287,7 @@ pub fn idle_waits() -> u64 {
 /// the interrupted task's R4–R11 (the caller-saved registers are already in the
 /// hardware exception frame on that task's stack), stores the resulting SP into
 /// `[current_tcb + sp]`, asks Rust for the next task, restores that task's
-/// R4–R11, zeroes `SysTick->VAL` so the successor gets a **full** slice, and
-/// returns with the right `EXC_RETURN` for the successor's stack (PSP for
+/// R4–R11, and returns with the right `EXC_RETURN` for the successor's stack (PSP for
 /// spawned tasks, MSP for the adopted `main`).
 ///
 /// `thumbv6m`-safe subset only: `mrs/msr`, `stmdb/ldmia`, `cmp`+`beq`, `lsls`,
@@ -301,6 +315,16 @@ pub unsafe extern "C" fn PendSV_Handler() {
         "lsls  r2, r2, #31",
         "beq   1f",
         "mrs   r0, msp",
+        // Task 0's registers are about to be saved *below* MSP, on the stack that every
+        // interrupt preempting PendSV also uses. Reserve that space first by moving MSP
+        // below it. Saving first and moving MSP afterwards (which is what this did) left a
+        // window in which SysTick or any device IRQ stacked its exception frame on top of
+        // the half-saved R4-R11; task 0 then resumed with that frame's LR/PC/xPSR in
+        // R9-R11 and faulted on its next access through them (UNALIGNED, seen in QEMU).
+        // This also keeps the `bl {sched}` below from pushing onto the saved frame.
+        "subs  r0, r0, #32",
+        "msr   msp, r0",
+        "adds  r0, r0, #32",
         "1:",
         // Save the callee-saved registers and publish the new SP.
         //
@@ -318,14 +342,9 @@ pub unsafe extern "C" fn PendSV_Handler() {
         "stmia r0!, {{r4-r7}}",
         "subs  r0, r0, #32",
         "str   r0, [r1, #{sp_off}]",
-        // Task 0's stack *is* MSP, and the `bl {sched}` below pushes on MSP: left
-        // alone it lands on top of the frame just saved and destroys it. Move MSP
-        // below that frame first. This is not a permanent change — the restore path
-        // sets the final MSP/PSP from the successor's saved SP before the return.
-        "ldrb  r2, [r1, #{flags_off}]",
-        "lsls  r2, r2, #31",
-        "beq   2f",
-        "msr   msp, r0",
+        // (For task 0, MSP already sits below the saved frame — see above. That is not
+        // a permanent change: the restore path sets the final MSP/PSP from the
+        // successor's saved SP before the return.)
         // 2: pick the next task in Rust (skips Dead nodes, updates the
         //    counters and the current-task register).
         "2:",
@@ -352,21 +371,18 @@ pub unsafe extern "C" fn PendSV_Handler() {
         "lsls  r2, r2, #31",
         "beq   3f",
         "msr   msp, r1",
-        // Restart the slice counter: zeroing VAL clears COUNTFLAG and reloads
-        // the countdown, so the successor always gets a complete slice and the
-        // period never accumulates drift.
-        "movs  r2, #0",
-        "ldr   r3, ={syst_cvr}",
-        "str   r2, [r3]",
+        // SysTick is deliberately NOT touched here. It free-runs on a fixed grid
+        // (tick N lands exactly N * slice cycles after start), which is what makes
+        // the timeline computable in advance. Restarting it on every switch both
+        // stretched each tick by the switch latency and let a task that yields
+        // faster than one slice hold the counter off forever: no tick, no
+        // wake-ups, no preemption.
         // Exception return, thread mode, MSP (0xFFFFFFF9).
         "ldr   r0, =0xFFFFFFF9",
         "bx    r0",
-        // 3: PSP task: same slice reset, PSP exception return (0xFFFFFFFD).
+        // 3: PSP task: PSP exception return (0xFFFFFFFD).
         "3:",
         "msr   psp, r1",
-        "movs  r2, #0",
-        "ldr   r3, ={syst_cvr}",
-        "str   r2, [r3]",
         "ldr   r0, =0xFFFFFFFD",
         "bx    r0",
         // 4: nothing is runnable. Stay in the handler and wait for an interrupt
@@ -387,7 +403,6 @@ pub unsafe extern "C" fn PendSV_Handler() {
         idle = sym rrkernel_idle_wait,
         sp_off = const TCB_SP_OFFSET,
         flags_off = const crate::tcb::TCB_FLAGS_OFFSET,
-        syst_cvr = const SYST_CVR,
     );
 }
 

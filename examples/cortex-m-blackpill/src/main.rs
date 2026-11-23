@@ -17,9 +17,14 @@ use rrkernel::{configure, thread, Slice};
 use rtt_target::rprintln;
 use stm32f4xx_hal::{pac, prelude::*, rcc::Config};
 
-#[rrkernel(log = rtt)]
+#[rrkernel]
 #[cortex_m_rt::entry]
 fn main() {
+    cortex_m_blackpill::keep_debug_alive_in_sleep();
+    // RTT belongs to the example, not to the kernel: the terminal is set up here, and the kernel is
+    // only handed a log sink so panics still reach it. Leave these lines out on a board with no probe.
+    rtt_target::rtt_init_print!();
+    rrkernel::log_with(|args| rprintln!("{}", args));
     // --- the HAL: clock and the board's LED ---------------------------------------
     let dp = pac::Peripherals::take().unwrap();
     // HSI, 16 MHz: no dependency on the board's crystal, so this cannot hang waiting for an

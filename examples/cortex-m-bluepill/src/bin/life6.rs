@@ -15,6 +15,7 @@ const CORE_HZ: u32 = 8_000_000;
 #[rrkernel]
 #[cortex_m_rt::entry]
 fn main() -> ! {
+    cortex_m_bluepill::keep_debug_alive_in_sleep();
     // The critical-section implementation has to be linked, or rtt-target fails at link time.
     let _ = cortex_m::interrupt::free(|_cs| ());
     rtt_target::rtt_init_print!();

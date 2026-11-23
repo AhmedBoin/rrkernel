@@ -81,9 +81,14 @@ fn quantum_of(id: u32) -> u32 {
     }
 }
 
-#[rrkernel(log = rtt)]
+#[rrkernel]
 #[cortex_m_rt::entry]
 fn main() {
+    cortex_m_blackpill::keep_debug_alive_in_sleep();
+    // RTT belongs to the example, not to the kernel: the terminal is set up here, and the kernel is
+    // only handed a log sink so panics still reach it. Leave these lines out on a board with no probe.
+    rtt_target::rtt_init_print!();
+    rrkernel::log_with(|args| rprintln!("{}", args));
     // The clock comes back from the HAL, so `configure` gets the frequency actually
     // running rather than one this file asserts.
     let dp = pac::Peripherals::take().unwrap();

@@ -80,8 +80,8 @@ static BUFFER_LEN: LenCell = LenCell(core::cell::UnsafeCell::new(0));
 /// The default log sink: append to a fixed target-RAM buffer.
 ///
 /// This is the default because it needs no hardware, no pins and no dependency — and a
-/// debugger can always read it (`probe-rs gdb` → `x/s &BUFFER`). Point `log_with` (or
-/// `#[rrkernel(log = rtt)]`) at a live console when you have one; until then, panics and
+/// debugger can always read it (`probe-rs gdb` → `x/s &BUFFER`). Point `log_with` at a
+/// live console (e.g. RTT) when you have one; until then, panics and
 /// faults still leave a readable trace instead of silence.
 pub fn log_to_buffer(args: core::fmt::Arguments) {
     struct W;

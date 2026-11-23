@@ -207,8 +207,13 @@ unsafe fn gic_enable_timer_irq(irq: u32) {
     // implementations and QEMU's distributor treat GICD_CTLR bit 0 as the
     // "distributor enabled" flag, so writing only the group-0 bit leaves the
     // whole controller disabled and interrupts simply never arrive.)
+    //
+    // Bit 2 is AckCtl: without it, an acknowledge of a group-1 interrupt through a CPU
+    // interface that treats the access as secure (QEMU's does) returns 0x3FE instead of the
+    // id. The level-triggered timer survived that, but the edge-triggered switch kick (SGI 0)
+    // was then never acknowledged, stayed pending and re-entered the IRQ for ever.
     write_volatile(gicc(GICC_PMR), 0xFF);
-    write_volatile(gicc(GICC_CTLR), 0b11);
+    write_volatile(gicc(GICC_CTLR), 0b111);
     write_volatile(gicd(GICD_CTLR), 0b11);
 }
 
@@ -261,9 +266,7 @@ macro_rules! mcr {
 // 62.5 MHz the low word wraps, which wrapping arithmetic handles exactly.
 mrc!(read_cntfrq, "c14, c0, 0");
 mrc!(read_cntp_tval, "c14, c2, 0");
-mcr!(write_cntp_tval, "c14, c2, 0");
 mcr!(write_cntp_ctl, "c14, c2, 1");
-mcr!(write_cntv_tval, "c14, c3, 0");
 mcr!(write_cntv_ctl, "c14, c3, 1");
 
 /// The timer's frequency, as reported by `CNTFRQ` — no guessing required on this
@@ -290,21 +293,73 @@ unsafe fn ticks_since_expiry() -> u32 {
     0u32.wrapping_sub(read_cntp_tval())
 }
 
-/// Restart the slice counter for whoever runs next: `TVAL = slice` counts down
-/// from a full slice and the `IMASK`/`ENABLE` bits are re-armed.
-///
-/// This is the A/R-profile equivalent of zeroing `SysTick->VAL` or rewriting
-/// `mtimecmp`, and it is what makes every slice full-length.
+// The tick grid needs the 64-bit counter and comparator, which only `mrrc`/`mcrr` reach:
+//   CNTPCT  mrrc p15, 0, c14     CNTVCT  mrrc p15, 1, c14
+//   CNTP_CVAL mcrr p15, 2, c14   CNTV_CVAL mcrr p15, 3, c14
+// Writing the *absolute* comparator is what keeps the grid exact: a `TVAL` read-modify-write
+// would add the few counter ticks between the read and the write to every period.
+mrc!(read_cntp_ctl, "c14, c2, 1");
+mrc!(read_cntv_ctl, "c14, c3, 1");
+
+#[inline]
+unsafe fn read_counter64() -> u64 {
+    let (lo, hi): (u32, u32);
+    if config().physical_timer {
+        asm!("isb", "mrrc p15, 0, {}, {}, c14", out(reg) lo, out(reg) hi, options(nomem, nostack));
+    } else {
+        asm!("isb", "mrrc p15, 1, {}, {}, c14", out(reg) lo, out(reg) hi, options(nomem, nostack));
+    }
+    ((hi as u64) << 32) | lo as u64
+}
+
+#[inline]
+unsafe fn write_cval(value: u64) {
+    let (lo, hi) = (value as u32, (value >> 32) as u32);
+    if config().physical_timer {
+        asm!("mcrr p15, 2, {}, {}, c14", in(reg) lo, in(reg) hi, options(nomem, nostack));
+    } else {
+        asm!("mcrr p15, 3, {}, {}, c14", in(reg) lo, in(reg) hi, options(nomem, nostack));
+    }
+    asm!("isb", options(nomem, nostack));
+}
+
+/// `ISTATUS`: the timer condition is met, i.e. a tick is due and not yet serviced.
+#[inline]
+unsafe fn tick_due() -> bool {
+    let ctl = if config().physical_timer { read_cntp_ctl() } else { read_cntv_ctl() };
+    ctl & (1 << 2) != 0
+}
+
+/// The absolute counter value at which the next tick is due. Touched only with IRQs masked.
+struct TickGrid(core::cell::UnsafeCell<u64>);
+// SAFETY: single CPU, and every access runs with IRQs masked.
+unsafe impl Sync for TickGrid {}
+static NEXT_TICK: TickGrid = TickGrid(core::cell::UnsafeCell::new(0));
+
+/// Start a fresh tick grid at `now + slice` and enable the timer. Only `start_timer` and
+/// `retune_timer` do this; switches never touch the timer.
 #[inline]
 unsafe fn rearm_timer() {
-    let slice = (*KERNEL.config.get()).slice_cycles;
+    let slice = (*KERNEL.config.get()).slice_cycles as u64;
+    let due = read_counter64().wrapping_add(slice);
+    *NEXT_TICK.0.get() = due;
+    write_cval(due);
     if config().physical_timer {
-        write_cntp_tval(slice);
         write_cntp_ctl(1); // ENABLE = 1, IMASK = 0
     } else {
-        write_cntv_tval(slice);
         write_cntv_ctl(1);
     }
+}
+
+/// Move the comparator to the next grid point: `CVAL += slice`. Tick N is due at exactly
+/// start + N * slice whatever switching happened in between, and a grid that has fallen behind
+/// stays pending, so every missed tick is still counted.
+#[inline]
+unsafe fn advance_tick_grid() {
+    let slice = (*KERNEL.config.get()).slice_cycles as u64;
+    let due = (*NEXT_TICK.0.get()).wrapping_add(slice);
+    *NEXT_TICK.0.get() = due;
+    write_cval(due);
 }
 
 // ---------------------------------------------------------------------------
@@ -432,11 +487,20 @@ unsafe extern "C" fn rrkernel_irq_switch() -> *mut TaskControlBlock {
     let irq = gic_acknowledge();
     trace(6, irq as usize);
 
-    crate::scheduler::on_tick();
-
-    // How late was this slice, in timer ticks?
-    if (*KERNEL.config.get()).measure != crate::tcb::Measure::Off {
-        crate::scheduler::record_period_error(ticks_since_expiry());
+    // A tick is counted only when the timer itself says one is due (`ISTATUS`). Counting every
+    // IRQ as a tick also counted the switch kick (SGI 0) that every sleep, yield, spawn and lock
+    // hand-off raises, plus every pass through the idle `wfi` loop, so the kernel clock ran ahead
+    // of real time and sleeps ended early. `ISTATUS` is the timer's own state, so it does not
+    // depend on what the GIC acknowledge returned (see above).
+    let ticked = tick_due();
+    TICK_SWITCH.store(ticked, core::sync::atomic::Ordering::Relaxed);
+    if ticked {
+        // How late was this tick, in timer ticks? Read before the comparator moves.
+        if (*KERNEL.config.get()).measure != crate::tcb::Measure::Off {
+            crate::scheduler::record_period_error(ticks_since_expiry());
+        }
+        advance_tick_grid();
+        crate::scheduler::on_tick();
     }
 
     let next = crate::scheduler::schedule_next();
@@ -447,22 +511,25 @@ unsafe extern "C" fn rrkernel_irq_switch() -> *mut TaskControlBlock {
     next
 }
 
+/// Whether the IRQ being serviced counted a tick, so `rrkernel_after_switch` knows its
+/// "time since the grid point" is a switch latency rather than an arbitrary phase.
+static TICK_SWITCH: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Runs **after** the switch, on the incoming task's stack: reclaim the outgoing
-/// task's memory, restart its successor's slice, and record how long the switch
-/// itself took (in timer ticks).
+/// task's memory and, for a tick-driven switch, record how long it took from the
+/// tick's grid point (in timer ticks). It does not touch the timer.
 #[no_mangle]
 unsafe extern "C" fn rrkernel_after_switch() {
-    let measuring = (*KERNEL.config.get()).measure != crate::tcb::Measure::Off;
-    // Read the overshoot *before* re-arming: that covers everything this switch
-    // did (policy, reclamation, the frame swap), which is exactly the cost that
-    // eats into the next slice.
-    let overshoot = if measuring { ticks_since_expiry() } else { 0 };
-
+    let measuring = (*KERNEL.config.get()).measure != crate::tcb::Measure::Off
+        && TICK_SWITCH.load(core::sync::atomic::Ordering::Relaxed);
     crate::scheduler::reclaim_finished_tasks();
-    rearm_timer();
 
     if measuring {
-        crate::scheduler::record_latency(overshoot);
+        // The comparator already points at the next grid point, so the time since the one
+        // just serviced is `slice - TVAL`: everything this switch did (policy, reclamation,
+        // the frame swap).
+        let slice = (*KERNEL.config.get()).slice_cycles;
+        crate::scheduler::record_latency(slice.wrapping_sub(read_cntp_tval()));
     }
 }
 
@@ -754,11 +821,13 @@ pub fn shutdown(_code: i32) -> ! {
 /// the critical section (if any) has ended, instead of switching inline.
 pub fn request_switch() {
     unsafe {
-        // GICD_SGIR: bits 24..25 choose the targets — 0b01 = "this CPU only" — and bits 0..3
-        // carry the SGI id; the kernel's switch signal is SGI 0, so the id contributes nothing
-        // to the value. Spelled out in the comment rather than as `| 0` in the expression,
-        // which is what `clippy::identity_op` (rightly) refuses to let past review.
-        let sgir = 1u32 << 24;
+        // GICD_SGIR: bits 24..25 are the TargetListFilter — 0b10 = "only the requesting CPU".
+        // (0b01, which this used to write, means "every CPU *except* the requesting one", so the
+        // kick never arrived here and every sleep, lock wait and yield ran on until the next
+        // tick.) Bits 0..3 carry the SGI id; the kernel's switch signal is SGI 0, so the id
+        // contributes nothing to the value. Spelled out in the comment rather than as `| 0` in
+        // the expression, which is what `clippy::identity_op` (rightly) refuses to let past review.
+        let sgir = 2u32 << 24;
         write_volatile(gicd(0xF00), sgir);
     }
 }

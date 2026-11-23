@@ -62,30 +62,20 @@ pub fn rrkernel(attr: TokenStream, item: TokenStream) -> TokenStream {
     let name = func.sig.ident.clone();
     let body = func.block.clone();
 
-    // `#[rrkernel(log = rtt)]` wires RTT — terminal, guard and sink — so an application
-    // writes none of that boilerplate. Anything else, including no argument at all, leaves
-    // the kernel's built-in RAM buffer as the sink, which needs no setup whatsoever.
-    let log_setup = match log_choice(attr).as_deref() {
-        Some("rtt") => quote! {
-            // RTT over the debug probe. The terminal is initialized here, and the flag
-            // keeps the sink from being called before it exists.
-            static RTT_UP: core::sync::atomic::AtomicBool =
-                core::sync::atomic::AtomicBool::new(false);
-            rtt_target::rtt_init_print!();
-            RTT_UP.store(true, core::sync::atomic::Ordering::Relaxed);
-            rrkernel::log_with(|a| {
-                if RTT_UP.load(core::sync::atomic::Ordering::Relaxed) {
-                    let _ = rtt_target::rprintln!("{}", a);
-                }
-            });
-        },
-        _ => quote! {},
-    };
+    // No arguments: logging is the application's business. An app that wants RTT calls
+    // `rtt_target::rtt_init_print!()` itself and hands the kernel a sink with `log_with`.
+    if !attr.is_empty() {
+        return syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "#[rrkernel] takes no arguments; initialize RTT (or any log sink) in main and pass it to rrkernel::log_with",
+        )
+        .to_compile_error()
+        .into();
+    }
 
     quote! {
         #(#attrs)*
         #vis fn #name() -> ! {
-            #log_setup
             // Mask interrupts once at startup, and (not incidentally) reference the
             // `cortex-m` crate: its `critical-section` implementation is what `rtt-target`
             // and most of the ecosystem link against, and a crate that nothing references
@@ -116,29 +106,4 @@ pub fn rrkernel(attr: TokenStream, item: TokenStream) -> TokenStream {
         }
     }
     .into()
-}
-
-/// Read `log = <name>` out of the attribute arguments, e.g. `#[rrkernel(log = rtt)]`.
-///
-/// Kept deliberately small: the only recognised value today is `rtt`. Anything else — no
-/// argument, or an unknown word — means "use the kernel's built-in default sink", which
-/// needs no setup and never fails to compile.
-fn log_choice(attr: TokenStream) -> Option<String> {
-    if attr.is_empty() {
-        return None;
-    }
-    use syn::parse::Parser;
-    let metas = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated
-        .parse(attr)
-        .ok()?;
-    for m in metas {
-        if let syn::Meta::NameValue(nv) = m {
-            if nv.path.is_ident("log") {
-                if let syn::Expr::Path(p) = nv.value {
-                    return p.path.get_ident().map(|i| i.to_string());
-                }
-            }
-        }
-    }
-    None
 }

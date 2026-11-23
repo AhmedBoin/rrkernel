@@ -116,14 +116,24 @@ Two details matter, and both were bugs at some point:
 
 ## 4. Slice timing: the part that makes it real-time
 
-Every backend re-arms or restarts the timer **on every switch** the "reset the
-interrupt counter so the next task gets a full slice" requirement. A task that
-exits early, or a spawn that kicks the scheduler, therefore never shortens
-anybody's slice, and the period cannot drift.
+On bare metal the tick timer runs on a **fixed grid that no switch touches**:
+tick N fires exactly N × slice after start. Quanta are whole ticks on that grid,
+so the whole timeline (and a group's window inside it) is computable before the
+code runs. A task switched in *between* ticks, because its predecessor blocked,
+yielded or exited early, counts that partial tick as the first of its quantum.
+
+The earlier design restarted the timer on every switch so the successor got a
+full slice. That had two costs. Every tick was stretched by the switch latency,
+so the clock drifted. Worse, a task that yields faster than one slice (any
+`event::wait_until` poll loop) restarted the countdown before it ever expired:
+no tick, no wake-ups, no preemption, the whole system frozen. The host and
+Xtensa ports below still restart on every switch.
 
 | | mechanism |
 |---|---|
-| Cortex-M | `SysTick->LOAD = cycles-1`, then `SysTick->VAL = 0` in the `PendSV` epilogue (clears `COUNTFLAG` and restarts the countdown) |
+| Cortex-M | `SysTick->LOAD = cycles-1`, free-running; `PendSV` never writes `SysTick->VAL` |
+| RISC-V | `mtimecmp += slice` in the timer trap only (absolute grid, missed ticks re-fire and are counted) |
+| ARM A/R | `CNTx_CVAL += slice` in the IRQ only when `CNTx_CTL.ISTATUS` says a tick is due |
 | Linux | one-shot `timer_settime` with `it_value = slice` on every switch |
 | Windows | one-shot `SetWaitableTimer(-slice)` on every switch |
 
@@ -349,7 +359,7 @@ ldr r2,[r1,#0];mov r8,r2; ... fp  ; restore R8-R11
 ldrb r2, [r0, #17]                ; flags (offset asserted = 17)
 lsls r2, r2, #31 / beq 3f
 msr MSP, r1                       ; task 0 path
-movs r2, #0 / ldr r3, =0xE000E018 / str r2, [r3]   ; SysTick->VAL = 0
+                                  ; SysTick is NOT touched: it free-runs (§4)
 mvn.w r0, #6 / bx r0              ; return 0xFFFFFFF9
 3: msr PSP, r1 / ... / mvn.w r0, #2 / bx r0          ; return 0xFFFFFFFD
 4: wfi / b 2b                     ; nothing runnable

@@ -40,6 +40,7 @@ static STOP: AtomicU32 = AtomicU32::new(0);
 #[rrkernel]
 #[cortex_m_rt::entry]
 fn main() {
+    cortex_m_bluepill::keep_debug_alive_in_sleep();
     // RTT belongs to the example, not to the kernel: the terminal is set up here, and the kernel is
     // only handed a log sink so panics still reach it. Leave these lines out on a board with no probe.
     rtt_target::rtt_init_print!();
@@ -68,8 +69,12 @@ fn main() {
                 ECHOED.fetch_add(n as u32, Ordering::Relaxed);
             }
             let after = scheduler::current_slices_run();
-            if after > before {
-                BUSY_SLICES.fetch_add(after - before, Ordering::Relaxed);
+            // `slices_run` counts dispatches, and a wait that blocked needs exactly one to
+            // return (the wake hands the reader the CPU once). Anything beyond that one was
+            // spent while parked, which is what must stay at zero.
+            let spent = after.wrapping_sub(before).saturating_sub(1);
+            if spent > 0 {
+                BUSY_SLICES.fetch_add(spent, Ordering::Relaxed);
             }
             WAITS.fetch_add(1, Ordering::Relaxed);
         }

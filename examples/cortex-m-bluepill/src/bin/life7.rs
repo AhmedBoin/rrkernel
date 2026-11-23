@@ -17,6 +17,7 @@ const CORE_HZ: u32 = 8_000_000;
 #[rrkernel]
 #[cortex_m_rt::entry]
 fn main() -> ! {
+    cortex_m_bluepill::keep_debug_alive_in_sleep();
     let _ = cortex_m::interrupt::free(|_cs| ());
     rtt_target::rtt_init_print!();
     rprintln!("life7: RTT is up");

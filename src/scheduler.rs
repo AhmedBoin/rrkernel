@@ -506,6 +506,18 @@ fn walk_limit() -> u32 {
     unsafe { *crate::tcb::KERNEL.nodes.get() }.saturating_add(2)
 }
 
+/// Step budget for a *depth-first* walk (`walk_tree`, `descend_and_arm`).
+///
+/// [`walk_limit`] bounds a walk along one path. A depth-first walk also pays for moving
+/// sideways and for climbing back up, and it counts those steps against the same budget: up
+/// to one visit, one sideways move and one climb per node. Using `walk_limit` here stopped
+/// the tick's wake sweep short of the last nodes of any tree with a nested group in it, so
+/// their sleeps never expired (the board example's `log` leaf: asleep from tick 11 on).
+#[inline]
+fn dfs_walk_limit() -> u32 {
+    walk_limit().saturating_mul(3)
+}
+
 /// Debug-only shape check: a group must have no stack/closure, a leaf no children.
 #[inline]
 unsafe fn check_node_wellformed(node: *mut TaskControlBlock) {
@@ -574,33 +586,79 @@ unsafe fn resume_child(group: *mut TaskControlBlock) -> *mut TaskControlBlock {
     crate::ring::first_runnable_from(head)
 }
 
-/// Descend through nested groups to an actual leaf, arming quanta on the way down.
+/// Descend from `top` to a runnable leaf, then arm quanta and set cursors along that path.
+///
+/// Each group is entered at its cursor (`resume_child`), and if that child's subtree has
+/// nothing runnable the group's *other* children are tried in ring order. Giving up on the
+/// whole group instead — which is what this used to do — let a sub-group whose leaves were
+/// all asleep hide a ready sibling indefinitely: the cursor only moves when a quantum is
+/// spent, and a group whose leaves block before each tick never spends one.
+///
+/// Iterative (parent pointers, no recursion), so kernel stack use does not grow with
+/// nesting depth; bounded by the shared walk budget, so a malformed tree cannot spin.
+/// Nothing is modified until a leaf is found, so a failed search leaves every cursor as it was.
 ///
 /// Null means the subtree has nothing runnable — not an error, just "this group has
 /// nothing to offer this time", and the caller bubbles up.
-unsafe fn descend_and_arm(mut node: *mut TaskControlBlock) -> *mut TaskControlBlock {
-    let mut depth = 0u32;
-    let limit = walk_limit();
-    while !node.is_null() && (*node).kind == crate::tcb::NodeKind::Group {
-        depth += 1;
-        if depth > limit {
-            return ptr::null_mut();
-        }
-        check_node_wellformed(node);
-        arm_if_needed(node);
-        let child = resume_child(node);
-        if !runnable(child) {
-            return ptr::null_mut();
-        }
-        (*node).current_child = child;
-        node = child;
-    }
-    if !runnable(node) {
+unsafe fn descend_and_arm(top: *mut TaskControlBlock) -> *mut TaskControlBlock {
+    if !runnable(top) {
         return ptr::null_mut();
     }
-    check_node_wellformed(node);
-    arm_if_needed(node);
-    node
+    let limit = dfs_walk_limit();
+    let mut steps = 0u32;
+    let mut p = top;
+    let leaf = 'search: loop {
+        steps += 1;
+        if steps > limit {
+            return ptr::null_mut();
+        }
+        check_node_wellformed(p);
+        if runnable(p) {
+            if (*p).kind != crate::tcb::NodeKind::Group {
+                break 'search p;
+            }
+            let child = resume_child(p);
+            if !child.is_null() {
+                p = child; // descend
+                continue;
+            }
+        }
+        // Nothing here: move to the next sibling, or up once a ring has been fully tried.
+        // A ring is entered at `resume_child(parent)`, so that is where it wraps.
+        loop {
+            steps += 1;
+            if p == top || steps > limit {
+                return ptr::null_mut();
+            }
+            let parent = (*p).parent;
+            if parent.is_null() {
+                return ptr::null_mut();
+            }
+            let next = (*p).next;
+            if is_linked(next) && next != resume_child(parent) {
+                p = next;
+                continue 'search;
+            }
+            p = parent;
+        }
+    };
+    // Commit: arm the leaf and every group up to `top`, and point each cursor at the path.
+    let mut n = leaf;
+    let mut guard = 0u32;
+    loop {
+        arm_if_needed(n);
+        guard += 1;
+        if n == top || guard > limit {
+            break;
+        }
+        let parent = (*n).parent;
+        if parent.is_null() {
+            break;
+        }
+        (*parent).current_child = n;
+        n = parent;
+    }
+    leaf
 }
 
 /// Hand the turn to the next runnable child of `group`, or bubble up to its parent.
@@ -809,7 +867,7 @@ unsafe fn walk_tree<F: FnMut(*mut TaskControlBlock)>(first: *mut TaskControlBloc
     // it ascends back to the owner. The owner itself is never visited — it was already seen
     // on the way *into* the ring, and for a level-1 walk it is the root.
     let owner = (*first).parent;
-    let limit = walk_limit();
+    let limit = dfs_walk_limit();
     let mut steps = 0u32;
     let mut p = first;
     loop {
@@ -2469,6 +2527,91 @@ mod nested_tests {
                     950,
                     "and it must be dispatched again with an empty ring"
                 );
+            }
+            // --- a sleeping sub-group must not hide its ready sibling ------------------
+            {
+                // examples/*/bin/nested.rs, found in QEMU: `ctrl`'s cursor sits on the group
+                // `fast`, whose leaves are both asleep, while `log` (a leaf under `ctrl`) is
+                // ready. Descending into `ctrl` resumed `fast`, found nothing there, and gave up
+                // on `ctrl` altogether, so `log` never ran while anything else existed.
+                let root = node(NodeKind::Group, u32::MAX, 0);
+                let main = node(NodeKind::Leaf, 1, 960);
+                let ctrl = node(NodeKind::Group, 5, 961);
+                let fast = node(NodeKind::Group, 1, 962);
+                let a = node(NodeKind::Leaf, 2, 963);
+                let b = node(NodeKind::Leaf, 2, 964);
+                let log = node(NodeKind::Leaf, 2, 965);
+                let bg = node(NodeKind::Leaf, 1, 966);
+                attach(root, &[main, ctrl, bg]);
+                attach(ctrl, &[fast, log]);
+                attach(fast, &[a, b]);
+                install(root, main);
+                for p in [main, a, b, bg] {
+                    (*p).state = TaskState::Blocked;
+                    (*p).block_deadline = *KERNEL.ticks.get() + 1000;
+                }
+                // `main` has just gone to sleep and asked for a switch.
+                let next = schedule_next();
+                assert!(!next.is_null(), "log is ready, so something must run");
+                assert_eq!((*next).id, 965, "the ready sibling of a sleeping group runs");
+                assert_eq!((*ctrl).current_child, log, "and ctrl's cursor follows it");
+                KERNEL.set_current(next);
+                // And on the tick path, with the same tree.
+                assert_eq!((*tick()).id, 965, "log keeps the CPU: nothing else can run");
+            }
+            // --- the nested example's dynamics: every leaf must keep running -----------
+            {
+                // Same tree, now driven the way the board drives it: a leaf that gets the CPU
+                // does a moment's work and sleeps for 10 ticks (switching away at once), and
+                // `main` sleeps for 50. Over 300 ticks every leaf must run about 30 times.
+                let root = node(NodeKind::Group, u32::MAX, 0);
+                let main = node(NodeKind::Leaf, 1, 970);
+                let ctrl = node(NodeKind::Group, 5, 971);
+                let fast = node(NodeKind::Group, 1, 972);
+                let a = node(NodeKind::Leaf, 2, 973);
+                let b = node(NodeKind::Leaf, 2, 974);
+                let log = node(NodeKind::Leaf, 2, 975);
+                let bg = node(NodeKind::Leaf, 1, 976);
+                attach(root, &[main, ctrl, bg]);
+                attach(ctrl, &[fast, log]);
+                attach(fast, &[a, b]);
+                install(root, main);
+                (*main).state = TaskState::Running;
+                // The walk budget comes from the node count, and earlier cases have inflated it.
+                // Pin it to this tree's real size (8 nodes, root included) so the budget is the
+                // one the board runs with; an inflated one hid exactly this bug.
+                *KERNEL.nodes.get() = 8;
+                let leaves = [main, a, b, log, bg];
+                let mut runs = [0u32; 5];
+                for _ in 0..300 {
+                    let _ = tick();
+                    // Run whoever holds the CPU until everyone is asleep again.
+                    for _ in 0..16 {
+                        let cur = KERNEL.current();
+                        let Some(i) = leaves.iter().position(|&l| l == cur) else { break };
+                        if (*cur).state == TaskState::Blocked {
+                            break; // idle: nothing was runnable
+                        }
+                        runs[i] += 1;
+                        (*cur).state = TaskState::Blocked;
+                        (*cur).block_deadline =
+                            *KERNEL.ticks.get() + if cur == main { 50 } else { 10 };
+                        let next = schedule_next();
+                        if next.is_null() {
+                            break;
+                        }
+                        KERNEL.set_current(next);
+                    }
+                }
+                for (i, r) in runs.iter().enumerate() {
+                    assert!(
+                        *r >= 5,
+                        "leaf {} ran {} times in 300 ticks (runs: main a b log bg = {:?})",
+                        (*leaves[i]).id,
+                        r,
+                        runs
+                    );
+                }
             }
         }
     }

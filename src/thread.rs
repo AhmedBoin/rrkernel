@@ -54,8 +54,8 @@ impl fmt::Display for SpawnError {
 ///   *current* task, so it runs on the very next switch rather than after a
 ///   full lap.
 /// * `KERNEL.total_threads` and `KERNEL.active_threads` are both incremented.
-/// * An immediate context switch is requested and the slice counter is
-///   restarted, so the newcomer registers instantly with a full slice.
+/// * An immediate context switch is requested, so the newcomer registers
+///   instantly (on bare metal it starts mid-tick: the tick grid is never restarted).
 ///
 /// The closure must be `'static`: a task may outlive the frame that spawned
 /// it, so nothing borrowed from the parent's stack is sound here.

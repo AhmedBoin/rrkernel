@@ -32,6 +32,7 @@ unsafe fn pre_init() {
 #[rrkernel]
 #[cortex_m_rt::entry]
 fn main() -> ! {
+    cortex_m_bluepill::keep_debug_alive_in_sleep();
     crumb(0x22);
     // The critical-section implementation has to be linked, or rtt-target fails at link time.
     let _ = cortex_m::interrupt::free(|_cs| ());

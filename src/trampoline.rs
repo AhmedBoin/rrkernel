@@ -50,8 +50,8 @@ pub unsafe extern "C" fn task_trampoline(tcb: *mut TaskControlBlock) -> ! {
 /// 4. queue this TCB for deferred-free (its stack cannot be unmapped while we
 ///    are still standing on it — [`scheduler::drain_pending_free`] does that
 ///    from kernel context on the next switch)
-/// 5. request an immediate context switch **and restart the slice counter**,
-///    so the successor gets a full slice instead of the remainder of this one
+/// 5. request an immediate context switch; on bare metal the successor gets
+///    the remainder of the current tick, because the tick grid is never restarted
 ///
 /// # Safety
 /// Callable only from the task's own context, after its body has returned.

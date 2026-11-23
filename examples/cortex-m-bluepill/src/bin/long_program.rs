@@ -8,9 +8,14 @@ use rtt_target::rprintln;
 /// The core clock: the one number the kernel cannot work out for itself.
 const CORE_HZ: u32 = 8_000_000;
 
-#[rrkernel(log = rtt)]
+#[rrkernel]
 #[cortex_m_rt::entry]
 fn main() {
+    cortex_m_bluepill::keep_debug_alive_in_sleep();
+    // RTT belongs to the example, not to the kernel: the terminal is set up here, and the kernel is
+    // only handed a log sink so panics still reach it. Leave these lines out on a board with no probe.
+    rtt_target::rtt_init_print!();
+    rrkernel::log_with(|args| rprintln!("{}", args));
     // The scheduler: core clock, slice, per-task stack. This is the timing contract.
     configure(CORE_HZ, Slice::Millis(1), 1024);
 
@@ -39,7 +44,7 @@ fn main() {
 /// late is corrected on the next period instead of accumulating, and no other thread's load
 /// can stretch it.
 fn periodic(name: &'static str, period_ms: u64, prints: u32) {
-    let period = Duration::from_millis(period_ms);
+    let period = Duration::from_secs(period_ms);
     let mut next = rrkernel::deadline_after(period);
     let mut n = 0u32;
     while prints == 0 || n < prints {

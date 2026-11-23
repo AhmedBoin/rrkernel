@@ -87,6 +87,7 @@ fn leaf(name: &'static str, runs: &AtomicU32, late: &AtomicU32) {
 #[rrkernel]
 #[cortex_m_rt::entry]
 fn main() {
+    cortex_m_bluepill::keep_debug_alive_in_sleep();
     // RTT belongs to the example, not to the kernel: the terminal is set up here, and the kernel is
     // only handed a log sink so panics still reach it. Leave these lines out on a board with no probe.
     rtt_target::rtt_init_print!();

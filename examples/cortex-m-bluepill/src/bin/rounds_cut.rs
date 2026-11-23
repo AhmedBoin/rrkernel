@@ -21,6 +21,7 @@ use rtt_target::rprintln;
 
 const CORE_HZ: u32 = 8_000_000;
 const MEASURE_TICKS: u64 = 48;
+const START_MARGIN_TICKS: u64 = 16;
 const SLOTS: usize = 4;
 
 #[derive(Clone, Copy)]
@@ -81,7 +82,7 @@ fn lookup(id: u32) -> Option<Report> {
     None
 }
 
-fn measured(id: u32) {
+fn measured(id: u32, start: u64) {
     let mut last = u64::MAX;
     let mut ticks = 0u32;
     let mut turns = 0u32;
@@ -89,7 +90,9 @@ fn measured(id: u32) {
     let mut longest = 0u32;
     loop {
         let t = rrkernel::now();
-        if t != last {
+        // Nothing before `start` counts: until then the siblings are still being spawned, and a
+        // task alone in its group rightly runs the whole window, which is not a turn.
+        if t >= start && t != last {
             if t == last.wrapping_add(1) {
                 run += 1;
             } else {
@@ -123,6 +126,7 @@ const B3: u32 = 203;
 #[rrkernel]
 #[cortex_m_rt::entry]
 fn main() {
+    cortex_m_bluepill::keep_debug_alive_in_sleep();
     // RTT belongs to the example, not to the kernel: the terminal is set up here, and the kernel is
     // only handed a log sink so panics still reach it. Leave these lines out on a board with no probe.
     rtt_target::rtt_init_print!();
@@ -133,16 +137,25 @@ fn main() {
         rrkernel::tick_ns()
     );
 
+    // Measuring starts at a tick chosen before the first spawn, far enough ahead that all three
+    // children exist by then (main only gets one tick in seven once the group is running).
+    let start = scheduler::deadline_after_ticks(START_MARGIN_TICKS);
     let g = thread::spawn_group(Parent::Root, Slice::Millis(3)).expect("group");
-    thread::spawn_in(Parent::Group(g), Slice::Micros(1500), || measured(B1)).expect("b1");
-    thread::spawn_in(Parent::Group(g), Slice::Millis(2), || measured(B2)).expect("b2");
-    thread::spawn_in(Parent::Group(g), Slice::Millis(4), || measured(B3)).expect("b3");
+    thread::spawn_in(Parent::Group(g), Slice::Micros(1500), move || measured(B1, start))
+        .expect("b1");
+    thread::spawn_in(Parent::Group(g), Slice::Millis(2), move || measured(B2, start)).expect("b2");
+    thread::spawn_in(Parent::Group(g), Slice::Millis(4), move || measured(B3, start)).expect("b3");
+    let spawned_by = rrkernel::now();
 
-    rrkernel::sleep_until(scheduler::deadline_after_ticks(MEASURE_TICKS));
+    rrkernel::sleep_until(start + MEASURE_TICKS);
     let st = scheduler::stats();
     rprintln!("--- narrow window: 3ms group over 1.5ms, 2ms and 4ms children ---");
     rprintln!("kernel: ticks {} switches {}", st.ticks, st.switches);
     let mut ok = true;
+    if spawned_by >= start {
+        rprintln!("FAIL: spawning ran past the start tick ({} >= {})", spawned_by, start);
+        ok = false;
+    }
     let quanta = [(B1, 3u32), (B2, 4), (B3, 8)];
     for (id, q) in quanta {
         match lookup(id) {

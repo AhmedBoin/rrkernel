@@ -55,6 +55,7 @@ fn cycles() -> u32 {
 #[rrkernel]
 #[cortex_m_rt::entry]
 fn main() {
+    cortex_m_bluepill::keep_debug_alive_in_sleep();
     // RTT belongs to the example, not to the kernel: the terminal is set up here, and the kernel is
     // only handed a log sink so panics still reach it. Leave these lines out on a board with no probe.
     rtt_target::rtt_init_print!();
@@ -251,6 +252,13 @@ fn report(idle_ticks: u64, idle_cycles: u64, expected: u64, idle_waits: u64) -> 
             permille
         );
         rprintln!("                  DWT is usable as the time base");
+    } else if unsafe { core::ptr::read_volatile(0xE000_EDF0 as *const u32) } & 1 != 0 {
+        // DHCSR.C_DEBUGEN: the kernel skips `wfi` on purpose while a probe is attached.
+        rprintln!(
+            "verdict (2)     : idle path SPINS ({} waits per tick) because a debugger is attached;",
+            waits_per_tick
+        );
+        rprintln!("                  power-cycle without the probe to measure the sleep");
     } else {
         rprintln!(
             "verdict (2)     : idle path SPINS ({} waits per tick): the pend clear did not take",
