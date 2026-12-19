@@ -105,6 +105,9 @@ const MIE_MTIE: usize = 1 << 7;
 pub const MCAUSE_TIMER: usize = 0x8000_0007;
 pub const MCAUSE_SOFT: usize = 0x8000_0003;
 
+/// `mcause` bit XLEN-1: set for an interrupt, clear for a synchronous exception.
+const MCAUSE_INTERRUPT: usize = 1 << (usize::BITS - 1);
+
 // ---------------------------------------------------------------------------
 // CLINT / timer configuration
 // ---------------------------------------------------------------------------
@@ -327,6 +330,13 @@ pub fn current_mepc() -> usize {
 unsafe extern "C" fn rrkernel_trap_switch(mcause: usize) -> *mut TaskControlBlock {
     let mepc = current_mepc();
 
+    // A synchronous exception (illegal instruction, a misaligned or faulting access, `ecall`,
+    // `ebreak`) is not a switch request. `mepc` still points at the instruction that trapped, so
+    // handling it like a kick returned straight into it: the fault re-trapped for ever, silently.
+    if mcause & MCAUSE_INTERRUPT == 0 {
+        report_exception(mcause, mepc);
+    }
+
     // Service what is *pending*, not what `mcause` says. The idle loop in `trap_entry`
     // re-enters here after `wfi` with the `mcause` of the original trap, which no longer says
     // what woke the core: trusting it either counted a tick on every pass (entered from the
@@ -367,6 +377,33 @@ unsafe extern "C" fn rrkernel_trap_switch(mcause: usize) -> *mut TaskControlBloc
         after_switch: false,
     });
     next
+}
+
+/// Say which exception it was through the log sink, then park, as the Cortex-M `HardFault`
+/// does. Still on the faulting task's stack with interrupts off: nothing here can switch.
+#[cold]
+fn report_exception(mcause: usize, mepc: usize) -> ! {
+    let mtval: usize;
+    unsafe {
+        asm!("csrr {}, mtval", out(reg) mtval, options(nomem, nostack, preserves_flags));
+    }
+    let what = match mcause {
+        0 => "instruction address misaligned",
+        1 => "instruction access fault",
+        2 => "illegal instruction",
+        3 => "breakpoint",
+        4 => "load address misaligned",
+        5 => "load access fault",
+        6 => "store/AMO address misaligned",
+        7 => "store/AMO access fault",
+        8 | 9 | 11 => "ecall",
+        _ => "exception",
+    };
+    crate::app_support::log_fmt(format_args!(
+        "!!! {}  mcause {:#010x} mepc {:#010x} mtval {:#010x}\r\n",
+        what, mcause, mepc, mtval
+    ));
+    crate::app_support::park()
 }
 
 /// Runs **after** the switch, i.e. on the incoming task's stack, so it can
