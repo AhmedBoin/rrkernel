@@ -326,7 +326,11 @@ unsafe fn write_cval(value: u64) {
 /// `ISTATUS`: the timer condition is met, i.e. a tick is due and not yet serviced.
 #[inline]
 unsafe fn tick_due() -> bool {
-    let ctl = if config().physical_timer { read_cntp_ctl() } else { read_cntv_ctl() };
+    let ctl = if config().physical_timer {
+        read_cntp_ctl()
+    } else {
+        read_cntv_ctl()
+    };
     ctl & (1 << 2) != 0
 }
 
