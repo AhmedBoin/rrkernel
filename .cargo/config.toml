@@ -5,8 +5,15 @@
 # ---------------------------------------------------------------------------
 # `link.exe` is only on PATH inside a Visual Studio Developer prompt. This
 # machine has VS 2026 Community + Windows SDK 10.0.28000.0, plus LLVM's
-# `lld-link.exe`, so we point rustc straight at LLVM's MSVC linker and give it
-# the three LIBPATHs it needs (MSVC CRT + UCRT + UM).
+# `lld-link.exe`, so we point rustc straight at LLVM's MSVC linker and tell it
+# where the three library folders are (MSVC CRT + UCRT + UM).
+#
+# The folders go in `LIB`, which `lld-link` reads just as `link.exe` does, and not
+# in `rustflags`: cargo drops `[target.<host>] rustflags` from host builds (build
+# scripts, proc macros) whenever `--target` is given, so a cross build or
+# `cargo publish --target ...` failed with "could not open 'kernel32.lib'".
+# `[env]` reaches every rustc that cargo runs, and a `LIB` that is already set
+# (by a Developer prompt, say) wins over this one.
 #
 # If you move this repo to another machine, regenerate the two version
 # directories:
@@ -20,11 +27,9 @@
 # set the env var CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER.
 [target.x86_64-pc-windows-msvc]
 linker = "lld-link.exe"
-rustflags = [
-    "-Clink-arg=/LIBPATH:C:\\Program Files\\Microsoft Visual Studio\\18\\Community\\VC\\Tools\\MSVC\\14.51.36231\\lib\\x64",
-    "-Clink-arg=/LIBPATH:C:\\Program Files (x86)\\Windows Kits\\10\\Lib\\10.0.28000.0\\ucrt\\x64",
-    "-Clink-arg=/LIBPATH:C:\\Program Files (x86)\\Windows Kits\\10\\Lib\\10.0.28000.0\\um\\x64",
-]
+
+[env]
+LIB = "C:\\Program Files\\Microsoft Visual Studio\\18\\Community\\VC\\Tools\\MSVC\\14.51.36231\\lib\\x64;C:\\Program Files (x86)\\Windows Kits\\10\\Lib\\10.0.28000.0\\ucrt\\x64;C:\\Program Files (x86)\\Windows Kits\\10\\Lib\\10.0.28000.0\\um\\x64"
 
 # ---------------------------------------------------------------------------
 # 2. Bare metal targets

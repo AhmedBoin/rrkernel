@@ -12,8 +12,9 @@ readme = "README.md"
 keywords = ["rtos", "no_std", "embedded", "cortex-m", "scheduler"]
 categories = ["embedded", "no-std", "concurrency"]
 # What does not belong in the published crate: the sibling workspace packages (they are separate
-# packages with their own `path` dependencies), the QEMU tooling, the CI config, and the explainer
-# video with its source (about 9 MB, served from GitHub instead). The example *sources* at
+# packages with their own `path` dependencies), the QEMU tooling, the CI config, the local cargo
+# config (it holds one machine's paths), and the explainer video with its source (about 9 MB,
+# served from GitHub instead). The example *sources* at
 # `examples/*.rs` are deliberately kept — the manifest declares them as targets.
 exclude = [
     "examples/cortex-m-bluepill/",
@@ -27,6 +28,7 @@ exclude = [
     "scripts/",
     "avr-specs/",
     ".github/",
+    ".cargo/",
     "docs/animation/",
     "docs/.nojekyll",
 ]
