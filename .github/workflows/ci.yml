@@ -114,16 +114,12 @@ jobs:
           timeout 120 cargo run -p firmware-riscv --target riscv32imac-unknown-none-elf --release 2>&1 | tee riscv.out
           echo "guest exit status: $?  (0 = the demo's verdict became the process status)"
           grep -q 'VERDICT  : PASS' riscv.out
-      - name: ARM A/R — verdict only (this guest never exits)
+      - name: ARM A/R — verdict *and* exit status
         run: |
-          set +e
-          timeout 60 cargo run -p firmware-arm-a --target armv7a-none-eabi --release > arma.out 2>&1
-          status=$?
-          cat arma.out
-          grep -q 'VERDICT  : PASS' arma.out || { echo "::error::ARM A/R produced no PASS verdict"; exit 1; }
-          if [ "$status" != "124" ]; then
-            echo "::warning::the ARM A/R guest exited by itself (status $status); docs and .cargo/config.toml say it does not"
-          fi
+          set -o pipefail
+          timeout 120 cargo run -p firmware-arm-a --target armv7a-none-eabi --release 2>&1 | tee arma.out
+          echo "guest exit status: $?  (0 = the demo's verdict became the process status)"
+          grep -q 'VERDICT  : PASS' arma.out
       - uses: actions/upload-artifact@v4
         if: always()
         with:

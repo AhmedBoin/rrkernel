@@ -164,13 +164,20 @@ fn semihost_exit(code: i32) -> ! {
     }
 }
 
-/// `bkpt 0xAB` with r0 = operation, r1 = argument.
+/// The A-profile ARM-state semihosting trap, `svc 0x123456`, with r0 = operation,
+/// r1 = argument.
+///
+/// Not `bkpt 0xAB`: that is the M-profile trap, and on an A/R core QEMU takes it as
+/// a real breakpoint (a prefetch abort) instead of a semihosting call. QEMU also
+/// refuses semihosting from user mode; tasks run in SVC mode (PL1), so they may
+/// call it. `svc 0x123456` does not assemble as Thumb, so a build that switched
+/// this code to Thumb fails to compile rather than trapping at run time.
 #[inline(always)]
 unsafe fn asm_semihost(op: usize, arg: usize) {
     core::arch::asm!(
         "mov r0, {op}",
         "mov r1, {arg}",
-        "bkpt 0xAB",
+        "svc 0x123456",
         op = in(reg) op,
         arg = in(reg) arg,
         // The debug stub may clobber anything, and it is a memory-visible operation.
