@@ -279,7 +279,12 @@ pub struct TaskInfo {
     pub is_current: bool,
 }
 
-/// Visit every task currently linked in the ring, in ring order.
+/// Visit every live task, depth first through the scheduling tree: each ring from its head,
+/// and a group's children where the group sits in its ring. Groups themselves are not tasks
+/// and are not reported, so the number of calls equals [`active_threads`].
+///
+/// (This used to walk only the level-1 ring, which reported each group as if it were a task
+/// and never reached a task inside one.)
 ///
 /// Safe to call from a task (takes a critical section) but *not* from inside
 /// the switch path. The callback runs with preemption masked, so it must be
@@ -287,30 +292,21 @@ pub struct TaskInfo {
 pub fn for_each_task(mut f: impl FnMut(TaskInfo)) {
     let g = critical::enter();
     unsafe {
-        let cur = KERNEL.current();
-        // Iterate from the ring head so this also works in the window where a
-        // task has unlinked itself and no switch has happened yet.
-        let start = if cur.is_null() || !(*cur).is_linked() {
-            *KERNEL.ring_head.get()
-        } else {
-            cur
-        };
-        if !start.is_null() && (*start).is_linked() {
-            let mut p = start;
-            loop {
-                f(TaskInfo {
-                    id: (*p).id,
-                    state: (*p).state,
-                    slices_run: (*p).slices_run,
-                    switches: (*p).switches,
-                    stack_size: (*p).stack_size,
-                    is_current: p == cur,
-                });
-                p = (*p).next;
-                if p == start || p.is_null() {
-                    break;
+        let root = *KERNEL.root.get();
+        if !root.is_null() {
+            let cur = KERNEL.current();
+            walk_tree((*root).children_head, &mut |p: *mut TaskControlBlock| {
+                if (*p).kind == crate::tcb::NodeKind::Leaf {
+                    f(TaskInfo {
+                        id: (*p).id,
+                        state: (*p).state,
+                        slices_run: (*p).slices_run,
+                        switches: (*p).switches,
+                        stack_size: (*p).stack_size,
+                        is_current: p == cur,
+                    });
                 }
-            }
+            });
         }
     }
     drop(g);
@@ -468,9 +464,9 @@ pub fn main_body<F: FnOnce()>(f: F) -> ! {
 // One rule covers every case:
 //
 //   **Each tick decrements the quantum of the running path — the current leaf and
-//   every ancestor. The OUTERMOST node on that path whose quantum reached zero
-//   decides what happens next: the turn passes to the next runnable child of that
-//   node's parent, or, if that node is the root, to the root's next runnable child.**
+//   every ancestor below the root. The OUTERMOST node on that path whose quantum
+//   reached zero decides what happens next: the turn passes to the next runnable
+//   child of that node's parent.** The root has no window and is never drained.
 //
 // Consequences, each a stated invariant:
 // * A group whose *own* quantum closed never touches its own cursor, so its next
@@ -481,12 +477,14 @@ pub fn main_body<F: FnOnce()>(f: F) -> ! {
 //   mid-visit keeps the rest of that visit.
 // * Children finishing early simply wrap their own ring and continue — underflow needs
 //   no special case, because the ancestor's quantum is still draining.
-// * A node with no runnable descendant bubbles the turn to its parent, and the root
-//   with nothing runnable is the existing idle path.
+// * A leaf that gives the CPU up itself (block, sleep, yield) ends its turn: its quantum
+//   is zeroed, its group carries on with the next child, and its next turn is a full one.
+// * A node with no runnable descendant bubbles the turn to its parent and ends its own
+//   window; the root with nothing runnable is the existing idle path.
 //
 // Depth 1 stays bit-for-bit the old flat scheduler: every level-1 leaf has a quantum of one
-// tick while the root's quantum is unbounded, so it is the *leaf* that expires and advances
-// the root's cursor — exactly one node per tick, which is the flat rotation.
+// tick and the root has no window, so it is the *leaf* that expires and advances the root's
+// cursor — exactly one node per tick, which is the flat rotation.
 // ---------------------------------------------------------------------------
 
 /// Step limit for every tree walk, derived from the number of TCBs the kernel has handed out.
@@ -700,8 +698,15 @@ unsafe fn advance_from(mut group: *mut TaskControlBlock) -> *mut TaskControlBloc
                 }
             }
         }
-        // Nothing runnable in this ring: this group's turn is over, ask its parent.
-        group = (*group).parent;
+        // Nothing runnable in this ring: this group's turn is over, ask its parent. Every group
+        // reached here is on the running path (the search only ever climbs parents), so its
+        // window is ended too: an idle group gives up the rest of its slot, exactly like a leaf
+        // that blocks, and its next visit is a full window. The root has no window to end.
+        let parent = (*group).parent;
+        if !parent.is_null() {
+            (*group).remaining_cycles = 0;
+        }
+        group = parent;
     }
 }
 
@@ -734,21 +739,30 @@ unsafe fn pick_next_leaf(cur: *mut TaskControlBlock) -> *mut TaskControlBlock {
         return advance_from(root);
     }
 
+    // A leaf that gave the CPU up itself -- it blocked (a sleep, a lock, a park) or yielded --
+    // has finished its turn, whatever quantum it had left. Zeroing it makes the rest of this
+    // function treat it exactly like a turn that ran out: its group carries on with the next
+    // child (the group's window is a timeline of its own, so a child leaving early must not end
+    // the group's slot), and its next turn is armed to a full quantum instead of resuming a
+    // remainder it gave away.
+    //
+    // History, because each half of this was a real bug. Returning a blocked task here because
+    // it still had quantum handed the CPU straight back to the task that had just asked to be
+    // switched away from; `sleep_until_tick` re-blocked it and the system ping-ponged in that
+    // loop with ticks and wake-ups stopped (`ticks=0` for ever on the board). The fix for that
+    // bubbled the turn to the *root*, which ended the whole group's slot whenever any child in it
+    // slept, and a yield was not seen at all, so `yield_now` was a no-op.
+    let yielded = (*cur).flags & crate::tcb::TCB_FLAG_YIELD != 0;
+    (*cur).flags &= !crate::tcb::TCB_FLAG_YIELD;
+    if yielded || !runnable(cur) {
+        (*cur).remaining_cycles = 0;
+    }
+
     let z = outermost_exhausted(cur);
     if z.is_null() {
-        // Nothing on the path is out of quantum: the leaf keeps the CPU, so this tick
-        // ends without a switch.
-        if runnable(cur) {
-            return cur;
-        }
-        // The current task is not runnable any more: it blocked (a sleep, or a lock) and still
-        // had quantum left. Returning it here handed the CPU straight back to the task that had
-        // just asked to be switched away from, so PendSV switched to *it*, `sleep_until_tick`
-        // re-blocked it, and the whole system ping-ponged in that retry loop while ticks, the
-        // other tasks and every wake-up stopped. On the board: `ticks=0` for ever, `spin=0`,
-        // `wakes=0` -- with no groups involved at all, which is why it looked like a nesting bug
-        // and why no host run could see it (the host tick source was stalled in that scenario).
-        return advance_from(root);
+        // Nothing on the path is out of quantum, and the leaf did not give its turn up: it
+        // keeps the CPU, so this tick ends without a switch.
+        return cur;
     }
     // A leaf on the path whose own quantum is spent has had its turn -- even when what ended
     // the visit was an *ancestor's* window closing on the same tick. Without this, the group's
@@ -782,13 +796,10 @@ unsafe fn pick_next_leaf(cur: *mut TaskControlBlock) -> *mut TaskControlBlock {
             n = (*n).parent;
         }
     }
-    if z == root {
-        // The root's own quantum closed: the top-level rotation advances, which for a
-        // depth-1 tree is exactly `ring::next_runnable(current_leaf)`.
-        return advance_from(root);
-    }
-    // An inner node's quantum closed. The turn passes to that node's parent — which is
-    // what leaves the node's own cursor untouched, so its next dispatch resumes.
+    // The outermost spent node's turn is over. The turn passes to that node's parent — which
+    // is what leaves the node's own cursor untouched, so its next dispatch resumes. For a
+    // level-1 node that parent is the root, and for a depth-1 tree this is exactly
+    // `ring::next_runnable(current_leaf)`. (`z` is never the root: the root has no window.)
     let parent = (*z).parent;
     if parent.is_null() {
         return advance_from(root);
@@ -806,7 +817,8 @@ unsafe fn outermost_exhausted(node: *mut TaskControlBlock) -> *mut TaskControlBl
     let mut p = node;
     let mut depth = 0u32;
     let limit = walk_limit();
-    while !p.is_null() {
+    // The root (the only node without a parent) is never a candidate: it has no window.
+    while !p.is_null() && !(*p).parent.is_null() {
         depth += 1;
         if depth > limit {
             break;
@@ -820,7 +832,13 @@ unsafe fn outermost_exhausted(node: *mut TaskControlBlock) -> *mut TaskControlBl
 }
 
 /// Spend one tick of quantum along the running path: the current leaf and every ancestor
-/// group, including the root.
+/// group below the root.
+///
+/// The root is **not** drained. It has no window of its own (the top-level rotation is driven
+/// by each level-1 node's quantum), and draining it from `u32::MAX` with nothing to re-arm it
+/// ran it down to zero after 2^32 ticks -- 49.7 days at a 1 ms tick -- after which every tick
+/// looked like "the root's window closed" and every multi-tick quantum and group window
+/// collapsed to a single tick. A kernel meant to keep time indefinitely cannot have a horizon.
 ///
 /// Draining *ancestors* is what gives a group's visit a bounded length at all. Draining
 /// only the leaf — which is what the first draft of this design did — leaves every
@@ -837,7 +855,7 @@ unsafe fn drain_current_path() {
     let mut n = KERNEL.current();
     let mut depth = 0u32;
     let limit = walk_limit();
-    while !n.is_null() {
+    while !n.is_null() && !(*n).parent.is_null() {
         depth += 1;
         if depth > limit {
             break;
@@ -942,10 +960,13 @@ pub unsafe fn schedule_next() -> *mut TaskControlBlock {
         if !cur.is_null() && (*cur).state == TaskState::Running {
             (*cur).state = TaskState::Ready;
         }
-        (*next).state = TaskState::Running;
         KERNEL.set_current(next);
         *KERNEL.switches.get() += 1;
     }
+    // Unconditionally: the current task can come back to itself without a switch after it was
+    // woken in place (it blocked, nothing else could run, its wake-up arrived), and it was then
+    // left `Ready` while it ran.
+    (*next).state = TaskState::Running;
     (*next).switches = (*next).switches.wrapping_add(1);
     (*next).slices_run = (*next).slices_run.wrapping_add(1);
     next
@@ -1280,8 +1301,23 @@ pub fn blocked_on_count(resource: u32) -> usize {
 ///
 /// With nothing else runnable there is nowhere to yield to and the call is a no-op: the caller
 /// keeps its slice (the tick still fires) rather than spinning it away.
+///
+/// Inside a group the turn passes to the group's next child: the group's window keeps running.
 pub fn yield_now() {
-    crate::arch::request_switch();
+    let g = critical::enter();
+    unsafe {
+        let me = KERNEL.current();
+        if me.is_null() {
+            // Interrupt or idle context: there is no turn to give away.
+            drop(g);
+            return;
+        }
+        // Without the flag the switch path cannot tell a yield from any other pended switch,
+        // and keeps the caller because it still has quantum.
+        (*me).flags |= crate::tcb::TCB_FLAG_YIELD;
+        crate::arch::request_switch();
+    }
+    drop(g);
 }
 
 /// A task identity that stays meaningful after the task is gone.
@@ -1461,23 +1497,18 @@ pub fn blocks_without_current() -> u64 {
     n
 }
 
-/// Number of tasks currently blocked (waiting for a lock, or sleeping).
+/// Number of tasks currently blocked (waiting for a lock, or sleeping), anywhere in the tree.
 pub fn blocked_threads() -> usize {
     let g = critical::enter();
     let mut n = 0usize;
     unsafe {
-        let head = *KERNEL.ring_head.get();
-        if !head.is_null() {
-            let mut p = head;
-            loop {
+        let root = *KERNEL.root.get();
+        if !root.is_null() {
+            walk_tree((*root).children_head, &mut |p: *mut TaskControlBlock| {
                 if (*p).state == TaskState::Blocked {
                     n += 1;
                 }
-                p = (*p).next;
-                if p.is_null() || p == head {
-                    break;
-                }
-            }
+            });
         }
     }
     drop(g);
@@ -2519,8 +2550,9 @@ mod nested_tests {
                 let who = tick(); // this one reaches the deadline
                 assert_eq!(
                     (*only).state,
-                    TaskState::Ready,
-                    "the deadline must wake it (no switch, so it stays Ready)"
+                    TaskState::Running,
+                    "the deadline must wake it, and the dispatch must mark it Running even \
+                     though no switch happened"
                 );
                 assert_eq!(
                     (*who).id,
@@ -2553,7 +2585,11 @@ mod nested_tests {
                 // `main` has just gone to sleep and asked for a switch.
                 let next = schedule_next();
                 assert!(!next.is_null(), "log is ready, so something must run");
-                assert_eq!((*next).id, 965, "the ready sibling of a sleeping group runs");
+                assert_eq!(
+                    (*next).id,
+                    965,
+                    "the ready sibling of a sleeping group runs"
+                );
                 assert_eq!((*ctrl).current_child, log, "and ctrl's cursor follows it");
                 KERNEL.set_current(next);
                 // And on the tick path, with the same tree.
@@ -2588,7 +2624,9 @@ mod nested_tests {
                     // Run whoever holds the CPU until everyone is asleep again.
                     for _ in 0..16 {
                         let cur = KERNEL.current();
-                        let Some(i) = leaves.iter().position(|&l| l == cur) else { break };
+                        let Some(i) = leaves.iter().position(|&l| l == cur) else {
+                            break;
+                        };
                         if (*cur).state == TaskState::Blocked {
                             break; // idle: nothing was runnable
                         }
@@ -2612,6 +2650,302 @@ mod nested_tests {
                         runs
                     );
                 }
+            }
+            *KERNEL.nodes.get() = 1000;
+
+            // --- the root never expires, however long the system has been up ---------
+            {
+                // The root's budget used to be drained like any other node's, from u32::MAX,
+                // and never re-armed. After 2^32 ticks (49.7 days at 1 ms, 5 days at 100 us)
+                // it reached zero for good, every tick then counted as "the root's window
+                // closed", and every multi-tick quantum and every group window collapsed to
+                // one tick. A root left with 3 ticks stands in for that uptime.
+                let root = node(NodeKind::Group, u32::MAX, 0);
+                let a = node(NodeKind::Leaf, 5, 1100);
+                let b = node(NodeKind::Leaf, 1, 1101);
+                attach(root, &[a, b]);
+                install(root, a);
+                (*root).remaining_cycles = 3;
+                let seq: Vec<u32> = (0..5).map(|_| (*tick()).id).collect();
+                assert_eq!(
+                    seq,
+                    vec![1100, 1100, 1100, 1100, 1101],
+                    "a 5-tick quantum must hold however much of the root's counter is left"
+                );
+                assert_eq!(
+                    (*root).remaining_cycles,
+                    3,
+                    "the root is never on the clock"
+                );
+            }
+
+            // --- a child that blocks hands the rest of the group's window to its sibling -
+            {
+                // The group's slot is a timeline of its own: when one child leaves it early,
+                // the next child in the same group carries on. Bubbling straight to the root
+                // (what this used to do) ended the group's slot early and split it across
+                // root laps.
+                let root = node(NodeKind::Group, u32::MAX, 0);
+                let g = node(NodeKind::Group, 4, 1200);
+                let a = node(NodeKind::Leaf, 2, 1201);
+                let b = node(NodeKind::Leaf, 2, 1202);
+                let x = node(NodeKind::Leaf, 1, 1203);
+                attach(root, &[g, x]);
+                attach(g, &[a, b]);
+                install(root, a);
+                (*a).state = TaskState::Running;
+                (*a).state = TaskState::Blocked;
+                (*a).block_deadline = *KERNEL.ticks.get() + 100;
+                let next = schedule_next();
+                assert_eq!((*next).id, 1202, "the sibling inside the group runs next");
+                assert_eq!((*g).remaining_cycles, 4, "and the group keeps its window");
+            }
+
+            // --- a leaf that blocks mid-quantum starts its next turn with a full one ----
+            {
+                let root = node(NodeKind::Group, u32::MAX, 0);
+                let a = node(NodeKind::Leaf, 3, 1300);
+                let b = node(NodeKind::Leaf, 1, 1301);
+                attach(root, &[a, b]);
+                install(root, a);
+                (*a).state = TaskState::Running;
+                assert_eq!((*tick()).id, 1300, "one tick into its 3-tick turn");
+                (*a).state = TaskState::Blocked;
+                (*a).block_deadline = *KERNEL.ticks.get() + 1;
+                let next = schedule_next();
+                assert_eq!((*next).id, 1301);
+                KERNEL.set_current(next);
+                // B's tick wakes A (deadline reached) and hands over.
+                let seq: Vec<u32> = (0..4).map(|_| (*tick()).id).collect();
+                assert_eq!(
+                    seq,
+                    vec![1300, 1300, 1300, 1301],
+                    "a turn given up early is over: the next one is a full quantum"
+                );
+            }
+
+            // --- yield_now gives the turn away -----------------------------------------
+            {
+                // `yield_now` only pends a switch. With the nested scheduler the switch path
+                // returned the current task whenever it still had quantum, so a yield was a
+                // no-op and `event::wait_until` spun through its whole slice.
+                let root = node(NodeKind::Group, u32::MAX, 0);
+                let a = node(NodeKind::Leaf, 1, 1400);
+                let b = node(NodeKind::Leaf, 1, 1401);
+                attach(root, &[a, b]);
+                install(root, a);
+                (*a).state = TaskState::Running;
+                (*a).flags |= crate::tcb::TCB_FLAG_YIELD;
+                let next = schedule_next();
+                assert_eq!((*next).id, 1401, "a yield hands the CPU to the next task");
+                assert_eq!(
+                    (*a).flags & crate::tcb::TCB_FLAG_YIELD,
+                    0,
+                    "the request is consumed"
+                );
+                assert_eq!(
+                    (*a).state,
+                    TaskState::Ready,
+                    "and the yielder stays runnable"
+                );
+            }
+
+            // --- yielding inside a group stays inside the group ------------------------
+            {
+                let root = node(NodeKind::Group, u32::MAX, 0);
+                let g = node(NodeKind::Group, 6, 1500);
+                let a = node(NodeKind::Leaf, 2, 1501);
+                let b = node(NodeKind::Leaf, 2, 1502);
+                let x = node(NodeKind::Leaf, 1, 1503);
+                attach(root, &[g, x]);
+                attach(g, &[a, b]);
+                install(root, a);
+                (*a).state = TaskState::Running;
+                (*a).flags |= crate::tcb::TCB_FLAG_YIELD;
+                let next = schedule_next();
+                assert_eq!((*next).id, 1502, "the group's next child, not the root's");
+                // A lone runnable task has nowhere to yield to and keeps the CPU.
+                let root = node(NodeKind::Group, u32::MAX, 0);
+                let only = node(NodeKind::Leaf, 1, 1504);
+                attach(root, &[only]);
+                install(root, only);
+                (*only).state = TaskState::Running;
+                (*only).flags |= crate::tcb::TCB_FLAG_YIELD;
+                assert_eq!((*schedule_next()).id, 1504, "nothing else to run: no-op");
+            }
+
+            // --- a group with nothing left to run gives up the rest of its window -------
+            {
+                let root = node(NodeKind::Group, u32::MAX, 0);
+                let g = node(NodeKind::Group, 4, 1600);
+                let a = node(NodeKind::Leaf, 2, 1601);
+                let x = node(NodeKind::Leaf, 1, 1602);
+                attach(root, &[g, x]);
+                attach(g, &[a]);
+                install(root, a);
+                (*a).state = TaskState::Running;
+                assert_eq!((*tick()).id, 1601);
+                (*a).state = TaskState::Blocked;
+                (*a).block_deadline = *KERNEL.ticks.get() + 2;
+                let next = schedule_next();
+                assert_eq!((*next).id, 1602, "nothing runnable in the group: bubble up");
+                assert_eq!(
+                    (*g).remaining_cycles,
+                    0,
+                    "the group's turn is over, so its next visit is a full window"
+                );
+                KERNEL.set_current(next);
+                // X's tick: A wakes on the next one; the group then gets a full 4-tick visit.
+                let seq: Vec<u32> = (0..7).map(|_| (*tick()).id).collect();
+                assert_eq!(seq, vec![1602, 1601, 1601, 1601, 1601, 1602, 1601]);
+            }
+
+            // --- the task that wakes while the CPU idles is marked Running -------------
+            {
+                let root = node(NodeKind::Group, u32::MAX, 0);
+                let only = node(NodeKind::Leaf, 1, 1700);
+                attach(root, &[only]);
+                install(root, only);
+                (*only).state = TaskState::Blocked;
+                (*only).block_deadline = *KERNEL.ticks.get() + 100;
+                assert!(schedule_next().is_null(), "nothing runnable: idle");
+                (*only).state = TaskState::Ready;
+                let next = schedule_next();
+                assert_eq!(next, only);
+                assert_eq!(
+                    (*only).state,
+                    TaskState::Running,
+                    "the dispatched task is Running"
+                );
+            }
+
+            // --- the group timeline, slot by slot: a 10-tick group over 3, 5 and 4 ------
+            {
+                // The children's turns laid end to end form one continuous timeline
+                // (A3 B5 C4 A3 B5 C4 ...), and each 10-tick slot of the group is the next 10
+                // ticks of it. X, a level-1 sibling, runs one tick between slots.
+                let root = node(NodeKind::Group, u32::MAX, 0);
+                let g = node(NodeKind::Group, 10, 1900);
+                let a = node(NodeKind::Leaf, 3, 1);
+                let b = node(NodeKind::Leaf, 5, 2);
+                let c = node(NodeKind::Leaf, 4, 3);
+                let x = node(NodeKind::Leaf, 1, 9);
+                attach(root, &[g, x]);
+                attach(g, &[a, b, c]);
+                install(root, ptr::null_mut());
+                let got: Vec<u32> = (0..44).map(|_| (*tick()).id).collect();
+                let run = |id: u32, n: usize| core::iter::repeat_n(id, n);
+                let want: Vec<u32> = core::iter::empty()
+                    // slot 1: A3 B5 C2
+                    .chain(run(1, 3))
+                    .chain(run(2, 5))
+                    .chain(run(3, 2))
+                    .chain(run(9, 1))
+                    // slot 2: C2 A3 B5
+                    .chain(run(3, 2))
+                    .chain(run(1, 3))
+                    .chain(run(2, 5))
+                    .chain(run(9, 1))
+                    // slot 3: C4 A3 B3
+                    .chain(run(3, 4))
+                    .chain(run(1, 3))
+                    .chain(run(2, 3))
+                    .chain(run(9, 1))
+                    // slot 4: B2 C4 A3 B1
+                    .chain(run(2, 2))
+                    .chain(run(3, 4))
+                    .chain(run(1, 3))
+                    .chain(run(2, 1))
+                    .chain(run(9, 1))
+                    .collect();
+                assert_eq!(got, want, "each slot continues the group's own timeline");
+            }
+
+            // --- the group timeline when the children need less than the slot: 8 over 2, 3
+            {
+                // Timeline A2 B3 A2 B3 ...: slot 1 = A2 B3 A2 B1, slot 2 = B2 A2 B3 A1,
+                // slot 3 = A1 B3 A2 B2.
+                let root = node(NodeKind::Group, u32::MAX, 0);
+                let g = node(NodeKind::Group, 8, 2000);
+                let a = node(NodeKind::Leaf, 2, 1);
+                let b = node(NodeKind::Leaf, 3, 2);
+                let x = node(NodeKind::Leaf, 1, 9);
+                attach(root, &[g, x]);
+                attach(g, &[a, b]);
+                install(root, ptr::null_mut());
+                let got: Vec<u32> = (0..27).map(|_| (*tick()).id).collect();
+                let run = |id: u32, n: usize| core::iter::repeat_n(id, n);
+                let want: Vec<u32> = core::iter::empty()
+                    .chain(run(1, 2))
+                    .chain(run(2, 3))
+                    .chain(run(1, 2))
+                    .chain(run(2, 1))
+                    .chain(run(9, 1))
+                    .chain(run(2, 2))
+                    .chain(run(1, 2))
+                    .chain(run(2, 3))
+                    .chain(run(1, 1))
+                    .chain(run(9, 1))
+                    .chain(run(1, 1))
+                    .chain(run(2, 3))
+                    .chain(run(1, 2))
+                    .chain(run(2, 2))
+                    .chain(run(9, 1))
+                    .collect();
+                assert_eq!(got, want, "an underfull group laps inside its slot");
+            }
+
+            // --- a task and a whole group inserted into a running group ----------------
+            {
+                // What `spawn_in(Parent::Group(..))` and `spawn_group(Parent::Group(..))` do
+                // under the hood: the newcomer goes right after the group's cursor, so it is
+                // the very next child that group runs, and a nested group inserted on the fly
+                // is scheduled like any other child.
+                let root = node(NodeKind::Group, u32::MAX, 0);
+                let g = node(NodeKind::Group, 6, 2100);
+                let a = node(NodeKind::Leaf, 2, 1);
+                let b = node(NodeKind::Leaf, 2, 2);
+                attach(root, &[g]);
+                attach(g, &[a, b]);
+                install(root, ptr::null_mut());
+                assert_eq!((*tick()).id, 1, "A starts the slot");
+                let n = node(NodeKind::Leaf, 1, 3);
+                (*n).parent = g;
+                insert_child(g, n);
+                let inner = node(NodeKind::Group, 2, 2101);
+                (*inner).parent = g;
+                insert_child(g, inner);
+                let d = node(NodeKind::Leaf, 1, 4);
+                let e = node(NodeKind::Leaf, 1, 5);
+                (*d).parent = inner;
+                insert_child(inner, d);
+                (*e).parent = inner;
+                insert_child(inner, e);
+                // g's ring is now A, inner, N, B (each insert lands right after the cursor A).
+                let got: Vec<u32> = (0..12).map(|_| (*tick()).id).collect();
+                assert_eq!(
+                    got,
+                    vec![1, 4, 5, 3, 2, 2, 1, 1, 4, 5, 3, 2],
+                    "both newcomers join the live rotation at once"
+                );
+            }
+
+            // --- task listings see the whole tree --------------------------------------
+            {
+                let root = node(NodeKind::Group, u32::MAX, 0);
+                let a = node(NodeKind::Leaf, 1, 1800);
+                let g = node(NodeKind::Group, 4, 1801);
+                let b = node(NodeKind::Leaf, 1, 1802);
+                let c = node(NodeKind::Leaf, 1, 1803);
+                attach(root, &[a, g]);
+                attach(g, &[b, c]);
+                install(root, a);
+                *KERNEL.ring_head.get() = a;
+                (*c).state = TaskState::Blocked;
+                let mut ids: Vec<u32> = Vec::new();
+                for_each_task(|t| ids.push(t.id));
+                assert_eq!(ids, vec![1800, 1802, 1803], "every task, and no group");
+                assert_eq!(blocked_threads(), 1, "a task blocked inside a group counts");
             }
         }
     }
