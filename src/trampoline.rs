@@ -48,7 +48,7 @@ pub unsafe extern "C" fn task_trampoline(tcb: *mut TaskControlBlock) -> ! {
 /// 2. O(1) unlink: `(*prev).next = next`, `(*next).prev = prev`
 /// 3. `active_threads -= 1`, and publish the successor as the ring head
 /// 4. queue this TCB for deferred-free (its stack cannot be unmapped while we
-///    are still standing on it — [`scheduler::drain_pending_free`] does that
+///    are still standing on it — [`scheduler::reclaim_finished_tasks`] does that
 ///    from kernel context on the next switch)
 /// 5. request an immediate context switch; on bare metal the successor gets
 ///    the remainder of the current tick, because the tick grid is never restarted

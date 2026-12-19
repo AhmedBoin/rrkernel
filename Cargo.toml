@@ -1,6 +1,6 @@
 [package]
 name = "rrkernel"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.88"
 authors = ["Mohamed A.Taha <ahmed.boin@gmail.com>"]
@@ -12,8 +12,9 @@ readme = "README.md"
 keywords = ["rtos", "no_std", "embedded", "cortex-m", "scheduler"]
 categories = ["embedded", "no-std", "concurrency"]
 # What does not belong in the published crate: the sibling workspace packages (they are separate
-# packages with their own `path` dependencies), the QEMU tooling, and the CI config. The example
-# *sources* at `examples/*.rs` are deliberately kept — the manifest declares them as targets.
+# packages with their own `path` dependencies), the QEMU tooling, the CI config, and the explainer
+# video with its source (about 9 MB, served from GitHub instead). The example *sources* at
+# `examples/*.rs` are deliberately kept — the manifest declares them as targets.
 exclude = [
     "examples/cortex-m-bluepill/",
     "examples/cortex-m-blackpill/",
@@ -26,6 +27,8 @@ exclude = [
     "scripts/",
     "avr-specs/",
     ".github/",
+    "docs/animation/",
+    "docs/.nojekyll",
 ]
 
 [lib]
@@ -39,7 +42,8 @@ path = "src/lib.rs"
 #
 # The same fact is why `cargo publish` needs `--target thumbv7m-none-eabi`: its verification build
 # defaults to the host, and the host is not a target this crate claims to support by default. The
-# command that works is in the README ("Publishing" section).
+# command that works publishes the macros first, then the kernel:
+#   cargo publish -p rrkernel-macros -p rrkernel --target thumbv7m-none-eabi
 [package.metadata.docs.rs]
 features = ["std"]
 default-target = "x86_64-unknown-linux-gnu"
@@ -78,7 +82,7 @@ macros = ["dep:rrkernel-macros"]
 
 [dependencies]
 # See `macros` above. The proc-macro crate only ever runs in the compiler.
-rrkernel-macros = { path = "rrkernel-macros", version = "0.2.0", optional = true }
+rrkernel-macros = { path = "rrkernel-macros", version = "0.3.0", optional = true }
 
 # --- The embedded ecosystem traits -----------------------------------------
 # `embedded-hal`, `embedded-hal-async`, `embedded-io` and `embedded-io-async` are **always**

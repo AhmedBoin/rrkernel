@@ -11,7 +11,7 @@
 //!   locks it holds; acquiring a lock whose id is not *greater* than the last one held is
 //!   refused with [`LockError::OrderViolation`]. A program that creates locks in the
 //!   order it takes them therefore cannot form a circular wait. Nesting deeper than
-//!   [`MAX_HELD_LOCKS`] is refused as well ([`LockError::TooManyHeldLocks`]), because a
+//!   [`MAX_HELD_LOCKS`](crate::tcb::MAX_HELD_LOCKS) is refused as well ([`LockError::TooManyHeldLocks`]), because a
 //!   lock that cannot be *recorded* would escape both this rule and the recovery path
 //!   below — the guarantee holds up to that depth, and past it you get an error, not a
 //!   quiet hole in the rule.

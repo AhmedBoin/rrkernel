@@ -655,7 +655,7 @@ pub fn mark_running() {}
 
 /// Release the OS thread handle of a finished task.
 ///
-/// Normally the tick thread has already closed it in [`suspend_and_maybe_close`]
+/// Normally the tick thread has already closed it in `suspend_and_maybe_close`
 /// when it switched away from the task; this is the safety net for a task that
 /// died without ever being switched away from (or on an error path), so a
 /// long-running host program that spawns tasks in a loop cannot leak handles.
@@ -672,7 +672,7 @@ pub unsafe fn on_task_reclaimed(tcb: *mut TaskControlBlock) {
     }
 }
 
-/// See [`crate::scheduler::drain_pending_free`]: the TCB the tick thread is
+/// See [`crate::scheduler::reclaim_finished_tasks`]: the TCB the tick thread is
 /// still holding as "the task I last resumed" must not be recycled, because the
 /// next switch needs its `backend` handle to suspend it and, if it is finished,
 /// to close that handle.

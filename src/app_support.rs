@@ -1,6 +1,6 @@
 //! The `app!` facade: everything a Cortex-M application should not have to write.
 //!
-//! [`app!`](crate::app) hides the four things every bare-metal rrkernel program needs and
+//! `app!` hides the four things every bare-metal rrkernel program needs and
 //! no *application* should own:
 //!
 //! * `#[cortex_m_rt::entry]` and the call into `scheduler::main_body` that makes the

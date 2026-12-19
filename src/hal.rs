@@ -5,7 +5,7 @@
 //!
 //! * **Layer A — the async driver.** Interrupt- or DMA-driven, waking through
 //!   [`crate::event::Signal`]. Written once, it is the single implementation of a peripheral.
-//! * **Layer B — the blocking facade** ([`Blocking`]). The *same* driver behind the blocking
+//! * **Layer B — the blocking facade** ([`Blocking`](crate::hal::Blocking)). The *same* driver behind the blocking
 //!   `embedded-hal` traits, implemented as `block_on(async_impl)` — so blocking code also gets
 //!   slice-friendly waiting, and the driver is not duplicated. This module.
 //! * **Layer C — the poll-yield fallback.** [`crate::event::wait_until`] for peripherals with no

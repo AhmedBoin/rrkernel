@@ -330,7 +330,7 @@ checksum = "76afc826de14238e6e8c374ddcc1fa19e374fd8dd986b0d2af0d02377261d83c"
 
 [[package]]
 name = "rrkernel"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "embedded-hal 1.0.0",
  "embedded-hal-async",
@@ -348,7 +348,7 @@ dependencies = [
 
 [[package]]
 name = "rrkernel-macros"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "proc-macro2",
  "quote",

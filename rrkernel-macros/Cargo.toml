@@ -1,6 +1,6 @@
 [package]
 name = "rrkernel-macros"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Attribute macros for rrkernel: #[rrkernel] turns a cortex-m-rt entry point into task 0, configures the kernel, and installs the fault and panic handlers."

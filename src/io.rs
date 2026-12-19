@@ -1,10 +1,10 @@
 //! `embedded-io` byte streams driven by an interrupt, without burning a slice while idle.
 //!
 //! This is the ISR-driven blocking read layer: a peripheral's interrupt handler
-//! pushes bytes into a [`Pipe`], and a task that reads from it **parks** instead of polling. The task
+//! pushes bytes into a [`Pipe`](crate::io::Pipe), and a task that reads from it **parks** instead of polling. The task
 //! is off the CPU between bytes, the round robin continues, and every read has a deadline.
 //!
-//! The same [`Pipe`] backs the blocking `embedded-io` traits and the async `embedded-io-async` ones,
+//! The same [`Pipe`](crate::io::Pipe) backs the blocking `embedded-io` traits and the async `embedded-io-async` ones,
 //! because both wait on the same [`Signal`] — so a driver is written once and offered in both forms.
 //!
 //! ```ignore
