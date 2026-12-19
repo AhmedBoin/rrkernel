@@ -455,11 +455,28 @@ pub unsafe extern "C" fn PendSV_Handler() {
 /// read from the same bit instead of from the TCB flag.
 ///
 /// Thumb-2 only, which every hard-float Cortex-M has (ARMv7E-M, ARMv8-M Mainline).
+#[cfg(all(target_abi = "eabihf", rrkernel_fpv5))]
+macro_rules! pendsv_fpu {
+    () => {
+        ".fpu fpv5-sp-d16"
+    };
+}
+#[cfg(all(target_abi = "eabihf", not(rrkernel_fpv5)))]
+macro_rules! pendsv_fpu {
+    () => {
+        ".fpu fpv4-sp-d16"
+    };
+}
 #[cfg(target_abi = "eabihf")]
 #[no_mangle]
 #[unsafe(naked)]
 pub unsafe extern "C" fn PendSV_Handler() {
     core::arch::naked_asm!(
+        // Tell the assembler there is an FPU. Rust 1.88 to at least 1.97 assemble naked
+        // functions without the target's FP features, so `vstmdb`/`vldmia` below fail there
+        // with "instruction requires: fp registers". The value is the one the compiler itself
+        // declares for the target, so the machine code and build attributes stay the same.
+        pendsv_fpu!(),
         "ldr   r3, ={kernel}",
         "ldr   r1, [r3]",
         "cmp   r1, #0",
