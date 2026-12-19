@@ -36,6 +36,9 @@
 //!  64 a3    68 a4    72 a5    76 a6    80 a7    84 t0    88 t1    92 t2
 //!  96 t3   100 t4   104 t5   108 t6   112 mepc 116 mstatus   120..128 pad
 //! ```
+//! With the F extension (`rrkernel_riscv_f`, set by `build.rs`) the frame is 256 bytes:
+//! `f0`-`f31` at 120..248 and `fcsr` at 248, saved after `mstatus` and restored before it.
+//!
 //! `gp` and `tp` are deliberately not saved: in a single-hart bare-metal kernel
 //! they are constants for the lifetime of the image.
 //!
@@ -48,8 +51,8 @@ use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};
 
 /// Size of the trap frame, rounded up to the 16-byte alignment the RISC-V ABI
-/// requires of `sp`.
-pub const FRAME_SIZE: usize = 128;
+/// requires of `sp`: 30 words, or 63 with the F extension's `f0`-`f31` and `fcsr`.
+pub const FRAME_SIZE: usize = if cfg!(rrkernel_riscv_f) { 256 } else { 128 };
 
 macro_rules! frame_off {
     ($($name:ident = $offset:expr),* $(,)?) => {
@@ -92,9 +95,143 @@ frame_off! {
     OFF_MSTATUS = 116,
 }
 
+/// The F extension's part of the frame: `f0`-`f31`, then `fcsr`. `fp_save!`/`fp_restore!`
+/// spell these offsets out as literals, because a `const` operand would have to be used in
+/// every build, F or not; the assertion below keeps the two in step.
+#[cfg(rrkernel_riscv_f)]
+pub const OFF_F0: usize = 120;
+#[cfg(rrkernel_riscv_f)]
+pub const OFF_FCSR: usize = 248;
+#[cfg(rrkernel_riscv_f)]
+const _: () =
+    assert!(OFF_F0 == OFF_MSTATUS + 4 && OFF_FCSR == OFF_F0 + 32 * 4 && OFF_FCSR + 4 <= FRAME_SIZE);
+
+// The frame holds 32-bit FP registers (`fsw`/`flw`). With D they are 64 bits wide, and every
+// switch would silently drop the upper half of a live double: refuse to build instead.
+#[cfg(rrkernel_riscv_d)]
+compile_error!(
+    "rrkernel: the RISC-V port saves 32-bit FP registers only; the D extension (64-bit \
+     f0-f31) is not supported. Build for an F-only target such as riscv32imafc."
+);
+
+/// Save the F extension's state into the frame (after `mstatus` is saved, so the task's own
+/// `FS` is what gets restored). `FS` is forced on first: a context that never enabled the FPU
+/// (task 0, if the startup code left `FS = Off`) would otherwise make `fsw` trap as illegal.
+/// `0x2000` is `MSTATUS_FS_INITIAL`; the offsets are `OFF_F0` and `OFF_FCSR`.
+#[cfg(rrkernel_riscv_f)]
+macro_rules! fp_save {
+    () => {
+        "
+        li   t1, 0x2000
+        csrs mstatus, t1
+        fsw  f0, 120(sp)
+        fsw  f1, 124(sp)
+        fsw  f2, 128(sp)
+        fsw  f3, 132(sp)
+        fsw  f4, 136(sp)
+        fsw  f5, 140(sp)
+        fsw  f6, 144(sp)
+        fsw  f7, 148(sp)
+        fsw  f8, 152(sp)
+        fsw  f9, 156(sp)
+        fsw  f10, 160(sp)
+        fsw  f11, 164(sp)
+        fsw  f12, 168(sp)
+        fsw  f13, 172(sp)
+        fsw  f14, 176(sp)
+        fsw  f15, 180(sp)
+        fsw  f16, 184(sp)
+        fsw  f17, 188(sp)
+        fsw  f18, 192(sp)
+        fsw  f19, 196(sp)
+        fsw  f20, 200(sp)
+        fsw  f21, 204(sp)
+        fsw  f22, 208(sp)
+        fsw  f23, 212(sp)
+        fsw  f24, 216(sp)
+        fsw  f25, 220(sp)
+        fsw  f26, 224(sp)
+        fsw  f27, 228(sp)
+        fsw  f28, 232(sp)
+        fsw  f29, 236(sp)
+        fsw  f30, 240(sp)
+        fsw  f31, 244(sp)
+        csrr t1, fcsr
+        sw   t1, 248(sp)
+        "
+    };
+}
+#[cfg(not(rrkernel_riscv_f))]
+macro_rules! fp_save {
+    () => {
+        ""
+    };
+}
+
+/// Restore the incoming task's F state, before its `mstatus` (whose `FS` may be `Off`) goes
+/// back: `FS` is still on from this trap's `fp_save!`.
+#[cfg(rrkernel_riscv_f)]
+macro_rules! fp_restore {
+    () => {
+        "
+        flw  f0, 120(sp)
+        flw  f1, 124(sp)
+        flw  f2, 128(sp)
+        flw  f3, 132(sp)
+        flw  f4, 136(sp)
+        flw  f5, 140(sp)
+        flw  f6, 144(sp)
+        flw  f7, 148(sp)
+        flw  f8, 152(sp)
+        flw  f9, 156(sp)
+        flw  f10, 160(sp)
+        flw  f11, 164(sp)
+        flw  f12, 168(sp)
+        flw  f13, 172(sp)
+        flw  f14, 176(sp)
+        flw  f15, 180(sp)
+        flw  f16, 184(sp)
+        flw  f17, 188(sp)
+        flw  f18, 192(sp)
+        flw  f19, 196(sp)
+        flw  f20, 200(sp)
+        flw  f21, 204(sp)
+        flw  f22, 208(sp)
+        flw  f23, 212(sp)
+        flw  f24, 216(sp)
+        flw  f25, 220(sp)
+        flw  f26, 224(sp)
+        flw  f27, 228(sp)
+        flw  f28, 232(sp)
+        flw  f29, 236(sp)
+        flw  f30, 240(sp)
+        flw  f31, 244(sp)
+        lw   t1, 248(sp)
+        csrw fcsr, t1
+        "
+    };
+}
+#[cfg(not(rrkernel_riscv_f))]
+macro_rules! fp_restore {
+    () => {
+        ""
+    };
+}
+
 /// `mstatus` for a task's first entry: return to machine mode (`MPP = M`) with
-/// interrupts enabled (`MPIE = 1`, which `mret` copies into `MIE`).
-const MSTATUS_TASK_ENTRY: usize = (3 << 11) | (1 << 7);
+/// interrupts enabled (`MPIE = 1`, which `mret` copies into `MIE`). With the F extension
+/// the FPU starts on (`FS = Initial`): with `FS = Off` the task's first FP instruction
+/// would trap as illegal.
+const MSTATUS_TASK_ENTRY: usize = (3 << 11)
+    | (1 << 7)
+    | if cfg!(rrkernel_riscv_f) {
+        MSTATUS_FS_INITIAL
+    } else {
+        0
+    };
+
+/// `mstatus.FS = Initial` (bits 13..14 = `01`): FP instructions allowed.
+const MSTATUS_FS_INITIAL: usize = 1 << 13;
 
 /// `mstatus.MIE`: the global interrupt enable that critical sections mask.
 const MSTATUS_MIE: usize = 1 << 3;
@@ -434,7 +571,8 @@ unsafe extern "C" fn rrkernel_after_switch() {
 /// the cause dispatched in Rust.
 ///
 /// Register discipline: naked, no prologue, no compiler involvement. Saves the 28
-/// GPRs that can carry live state plus `mepc`/`mstatus`, publishes `sp` into
+/// GPRs that can carry live state plus `mepc`/`mstatus` (and, with the F extension,
+/// `f0`-`f31` and `fcsr`), publishes `sp` into
 /// `current_tcb->sp`, asks Rust for the next task, switches `sp`, lets Rust
 /// reclaim and re-arm on the *new* stack, restores the incoming frame and `mret`s.
 ///
@@ -479,6 +617,7 @@ pub unsafe extern "C" fn trap_entry() {
         "sw t0, {off_mepc}(sp)",
         "csrr t0, mstatus",
         "sw t0, {off_mstatus}(sp)",
+        fp_save!(),
         // --- publish sp into current_tcb (null before the first switch) ----
         "la t0, {kernel}",
         "lw t1, 0(t0)",
@@ -493,6 +632,7 @@ pub unsafe extern "C" fn trap_entry() {
         "lw sp, 0(a0)",
         "call {after_switch}",
         // --- restore the incoming frame -----------------------------------
+        fp_restore!(),
         "lw t0, {off_mepc}(sp)",
         "csrw mepc, t0",
         "lw t0, {off_mstatus}(sp)",
