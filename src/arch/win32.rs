@@ -301,21 +301,34 @@ unsafe fn now_ns() -> u64 {
 // The tick thread: the one and only place a context switch happens on Win32
 // ---------------------------------------------------------------------------
 
-/// Take the CPU away from `prev` and, if that task has finished, close its
-/// thread handle at the same moment.
+/// Take the CPU away from `prev` or, if that task has finished, let its thread
+/// finish exiting and close its handle.
+///
+/// A finished task is **never suspended**. Its thread has left the kernel by
+/// then (`exit_task` drops the kernel lock before `ExitThread`), but
+/// `ExitThread` itself runs the loader's thread-detach path: it holds the
+/// process loader lock and frees per-thread data through the process heap and
+/// the UCRT, each behind its own lock. Nothing ever resumes a dead task, so
+/// suspending it there froze the thread with those locks held for the rest of
+/// the process. Every task thread that started afterwards then blocked in
+/// `LdrInitializeThunk`, waiting for the loader lock, and `smoke` and
+/// `roundrobin_demo` hung in about half of their runs. Letting the exit finish
+/// alongside the next task is safe because that code touches no kernel state.
 ///
 /// Closing here (rather than at reclaim time) is deliberate: this is the only
 /// point where we know the handle value cannot be aliased by a newly created
-/// thread, because the TCB is pinned until the switch completes.
+/// thread, because the TCB is pinned until the switch completes. Closing a
+/// thread handle does not stop the thread.
 unsafe fn suspend_and_maybe_close(prev: *mut TaskControlBlock, _next: Handle) {
     let h = (*prev).backend as Handle;
     if h.is_null() {
         return;
     }
-    SuspendThread(h);
     if (*prev).state == TaskState::Dead {
         CloseHandle(h);
         (*prev).backend = ptr::null_mut();
+    } else {
+        SuspendThread(h);
     }
 }
 
