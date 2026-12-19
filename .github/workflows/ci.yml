@@ -104,7 +104,8 @@ jobs:
       - name: install QEMU
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-arm qemu-system-misc
+          # Ubuntu 26.04 (QEMU 10) ships qemu-system-riscv32 in its own package, no longer in -misc.
+          sudo apt-get install -y qemu-system-arm qemu-system-misc qemu-system-riscv
       - name: Cortex-M firmware links (the flagship target)
         run: cargo build -p firmware-cortex-m --target thumbv7m-none-eabi --release
       - name: RISC-V 32 — verdict *and* exit status
