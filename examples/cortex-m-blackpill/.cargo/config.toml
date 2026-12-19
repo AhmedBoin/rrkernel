@@ -8,8 +8,12 @@ runner = "probe-rs run --chip STM32F401CE"
 # `cortex-m-rt` ships `link.x`, which `INCLUDE`s our `memory.x`.
 rustflags = ["-C", "link-arg=-Tlink.x"]
 
+# Hard-float (the F401 has an FPU): `cargo run --release --bin fpu --target thumbv7em-none-eabihf`.
+[target.thumbv7em-none-eabihf]
+runner = "probe-rs run --chip STM32F401CE"
+rustflags = ["-C", "link-arg=-Tlink.x"]
+
 [build]
-# Soft-float on purpose: the kernel's Cortex-M port saves no FPU registers (lazy stacking
-# is disabled to make a stack switch safe), so a hard-float build could corrupt a task that
-# uses floating point. Nothing here needs the FPU.
+# Soft-float by default because nothing here but `fpu` needs the FPU. Hard-float builds are safe:
+# the kernel's `PendSV` saves each task's FPU registers on `*-eabihf` targets.
 target = "thumbv7em-none-eabi"
