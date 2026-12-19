@@ -28,9 +28,9 @@ There is no per-level timer. The hardware fires at the **configured slice** — 
 and each tick spends one tick of quantum:
 
 > **Each tick decrements the quantum of the running path: the current leaf and every
-> ancestor group. The OUTERMOST node on that path whose quantum reached zero decides what
-> happens next — the turn passes to the next runnable child of that node's parent, or, if
-> that node is the root, to the root's next runnable child.**
+> ancestor group below the root. The OUTERMOST node on that path whose quantum reached zero
+> decides what happens next — the turn passes to the next runnable child of that node's
+> parent.** The root has no window and is never drained.
 
 Everything else follows:
 
@@ -45,14 +45,23 @@ Everything else follows:
   same mechanism as bullet one (overflow). Note this means both children do get CPU in the
   truncating visit; a 10-tick group with 8+8-tick children runs C1 for 8 ticks and C2 for
   2, then resumes C2 with 6 left.
-* **A node with no runnable descendant bubbles up**, and the root with nothing runnable is
-  the existing idle path.
+* **A leaf that gives the CPU up itself ends its turn.** Blocking, sleeping or `yield_now`
+  zeroes its quantum: the group carries on with its next child (the group's window keeps
+  running — a child leaving early does not end the group's slot), and the leaf's next turn
+  is a full quantum rather than the remainder it gave away.
+* **A node with no runnable descendant bubbles up and ends its own window**, so its next
+  visit is a full window; the root with nothing runnable is the existing idle path.
+
+Worked example (it is a test, `nested_scheduling_invariants`): a 10-tick group over children
+of 3, 5 and 4 ticks lays their turns end to end — A3 B5 C4 A3 B5 C4 … — and each slot of the
+group is the next 10 ticks of that timeline: `A3 B5 C2`, then `C2 A3 B5`, then `C4 A3 B3`,
+then `B2 C4 A3 B1`. An 8-tick group over 2 and 3 runs `A2 B3 A2 B1`, then `B2 A2 B3 A1`.
 
 | quantity | unit |
 |---|---|
 | the tick | the slice passed to `configure()`, in timer cycles (`KERNEL.config.slice_cycles`) |
 | a node's quantum (`slice_cycles`) | **ticks**; `1` is the configured slice |
-| the root's quantum | unbounded (the root never expires) — top-level rotation is driven by each level-1 node's own quantum, which is what a multi-tick group visit needs |
+| the root's quantum | none: the root is never drained and never expires — top-level rotation is driven by each level-1 node's own quantum, which is what a multi-tick group visit needs |
 | a node's remaining budget (`remaining_cycles`) | ticks; `0` means "not armed" |
 | every sleep, timeout and deadline | global ticks (`KERNEL.ticks`) — never a per-node clock |
 
@@ -179,6 +188,13 @@ earlier revision of this document described -- every level-1 node advances the r
 every tick, which truncates any deeper visit to a single tick and makes a multi-tick visit
 impossible to complete. Depth 1 is still bit-for-bit the flat ring, because there it is the
 level-1 *leaf's* one-tick quantum that expires and moves the cursor.
+
+**Correction (later review):** `u32::MAX` was not unbounded. The tick drained the root like
+every other node on the running path and nothing ever re-armed it, so after 2^32 ticks — 49.7
+days at a 1 ms tick, under 5 days at 100 µs — it reached zero for good. From then on every tick
+looked like "the root's window closed", and every multi-tick quantum and every group window
+collapsed to one tick. The drain and the exhaustion check now stop below the root, and a test
+starts the root with 3 ticks left to stand in for that uptime.
 
 ### Tests, all driven against the real tick path
 

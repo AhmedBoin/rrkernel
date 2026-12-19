@@ -150,9 +150,14 @@ fn main() {
     // children exist by then (main only gets one tick in five once the group is running).
     let start = scheduler::deadline_after_ticks(START_MARGIN_TICKS);
     let g = thread::spawn_group(Parent::Root, Slice::Millis(2)).expect("group");
-    thread::spawn_in(Parent::Group(g), Slice::Millis(1), move || measured(A1, start)).expect("a1");
-    thread::spawn_in(Parent::Group(g), Slice::Micros(500), move || measured(A2, start))
-        .expect("a2");
+    thread::spawn_in(Parent::Group(g), Slice::Millis(1), move || {
+        measured(A1, start)
+    })
+    .expect("a1");
+    thread::spawn_in(Parent::Group(g), Slice::Micros(500), move || {
+        measured(A2, start)
+    })
+    .expect("a2");
     let spawned_by = rrkernel::now();
 
     let t0 = start;
@@ -182,7 +187,11 @@ fn main() {
                 b.longest
             );
             if spawned_by >= start {
-                rprintln!("FAIL: spawning ran past the start tick ({} >= {})", spawned_by, start);
+                rprintln!(
+                    "FAIL: spawning ran past the start tick ({} >= {})",
+                    spawned_by,
+                    start
+                );
             }
             let ok = spawned_by < start
                 && a.longest <= 2

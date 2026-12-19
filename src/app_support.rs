@@ -191,10 +191,10 @@ pub fn exit_main() -> ! {
 ///
 /// Only the **dev** profile reported it: the release profile sets `lto = "fat"`, so the
 /// library is built as bitcode and this function — which no A/R firmware calls — is dropped
-/// before codegen, leaving the assembler nothing to reject. Gating on
-/// `target_feature = "mclass"` makes the two profiles agree, so a stale `VERDICT : PASS`
-/// can no longer hide a build failure.
-#[cfg(all(target_arch = "arm", target_feature = "mclass"))]
+/// before codegen, leaving the assembler nothing to reject. Gating on the M-profile cfg
+/// (`rrkernel_mclass`, set by `build.rs`) makes the two profiles agree, so a stale
+/// `VERDICT : PASS` can no longer hide a build failure.
+#[cfg(all(target_arch = "arm", rrkernel_mclass))]
 pub fn hard_fault() -> ! {
     let cfsr = unsafe { core::ptr::read_volatile(0xE000_ED28 as *const u32) };
     let hfsr = unsafe { core::ptr::read_volatile(0xE000_ED2C as *const u32) };
@@ -226,7 +226,7 @@ pub fn hard_fault() -> ! {
 /// In practice an A/R application never reaches this: the A/R port reports faults through its
 /// own trap entry. It exists so that `app!` still links on such a target, and so that the
 /// failure mode is a printed reason instead of a silent park.
-#[cfg(all(target_arch = "arm", not(target_feature = "mclass")))]
+#[cfg(all(target_arch = "arm", not(rrkernel_mclass)))]
 pub fn hard_fault() -> ! {
     let cpsr: u32;
     let sp: u32;

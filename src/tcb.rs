@@ -71,6 +71,13 @@ pub const TCB_FLAG_USE_MSP: u8 = 1 << 0;
 /// never be set in the gap between "checked" and "blocked".
 pub const TCB_FLAG_WOKEN: u8 = 1 << 1;
 
+/// `flags` bit: the task called `scheduler::yield_now` and the switch path has not served it yet.
+///
+/// A yield only pends a switch, and the switch path cannot otherwise tell "give my turn away" from
+/// "a spawn or a wake asked for a look": both arrive as the same pended switch, with the caller
+/// still runnable and still holding quantum. The flag is what makes the switch path end the turn.
+pub const TCB_FLAG_YIELD: u8 = 1 << 2;
+
 /// Task Control Block.
 ///
 /// # ABI warning

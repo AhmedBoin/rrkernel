@@ -157,8 +157,17 @@ Timing accuracy is measured, not asserted:
 
 ### Cortex-M (`arch/cortex_m.rs`)
 
-* `SysTick_Handler` only sets `PENDSVSET`; the switch happens in `PendSV`, which
+* `SysTick_Handler` counts the tick (`on_tick`, inside a critical section, because
+  device IRQs outrank it) and sets `PENDSVSET`; the switch happens in `PendSV`, which
   has the lowest priority and therefore never preempts another handler.
+* Priorities (`set_exception_priorities`): PendSV is written 0xFF and read back,
+  which yields the lowest level the chip implements (unimplemented bits read as
+  zero: 2 bits on ARMv6-M, 3-8 on v7-M/v8-M). SysTick goes one implemented level
+  above it, because the idle loop runs inside `PendSV` and only a more urgent
+  exception can wake it. Fields as in CMSIS: PendSV = SHPR3[23:16], SysTick =
+  SHPR3[31:24], word access (ARMv6-M has no byte access to SHPR). An earlier
+  revision wrote SysTick's value into the PendSV field, which left PendSV at level 7
+  of 16 on an STM32 (read back in QEMU: SHPR3 = 0x00700000; now 0xE0F00000).
 * The switch saves R4–R11 as **two 16-bit `stmia`s with `mov`s through r4–r7**,
   not one Thumb-2 `stmdb {r4-r11}`: the 16-bit LDM/STM encoding can only address
   r0–r7, and `thumbv6m` (Cortex-M0) has no Thumb-2. Cost: ~4 cycles on M3+.
@@ -170,9 +179,15 @@ Timing accuracy is measured, not asserted:
   MSP is the only way to adopt the running `main` without relocating a live C
   stack (copying the stack breaks every frame pointer). Cost: MSP doubles as the
   kernel/ISR stack, so keep `main` light.
-* Lazy FP stacking is disabled (`FPCCR.ASPEN = LSPEN = 0`) and no S-registers are
-  saved: a lazy FPU frame pushed on the wrong stack after a stack switch is the
-  classic silent-corruption bug. Use the soft-float target or extend `PendSV`.
+* FPU: soft-float images never touch `FPCCR` and use the v6-M-safe `PendSV`. On
+  `*-eabihf` targets a second `PendSV` does what FreeRTOS's `ARM_CM4F` port does:
+  automatic and lazy FP stacking stay **on**, EXC_RETURN is saved per task (bit 2
+  picks MSP/PSP, bit 4 says whether the hardware frame is an extended one), and
+  S16-S31 are saved only for extended frames. The `vstmdb` is the first FP
+  instruction in the handler, so the hardware finishes the lazy S0-S15/FPSCR save
+  into the *outgoing* task's frame before the stacks change. `fpu.rs` in the Black
+  Pill example checks it: 0 corrupted registers in QEMU, against 52 245 with the
+  earlier port, which disabled lazy stacking and saved no S-registers.
 * `PRIMASK` is used for critical sections rather than `BASEPRI`, which does not
   exist on ARMv6-M. Ring policy lives in Rust (`rrkernel_schedule_next`); the
   assembly does only register/stack mechanics.
@@ -438,8 +453,6 @@ Bring-up tooling that made this tractable, and is kept in the tree:
   `slice_cycles`/state no ABI change needed.
 * **Per-task quantum** is already reserved in the TCB (`slice_cycles`), still
   pure round robin, for workloads that need longer stretches than others.
-* **FPU support on Cortex-M** means `vstmdb`/`vldmia` of S16–S31 in `PendSV` plus
-  keeping lazy stacking off; a `fpu` feature is the natural shape of that work.
 
 ---
 

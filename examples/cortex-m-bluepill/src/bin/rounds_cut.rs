@@ -141,10 +141,18 @@ fn main() {
     // children exist by then (main only gets one tick in seven once the group is running).
     let start = scheduler::deadline_after_ticks(START_MARGIN_TICKS);
     let g = thread::spawn_group(Parent::Root, Slice::Millis(3)).expect("group");
-    thread::spawn_in(Parent::Group(g), Slice::Micros(1500), move || measured(B1, start))
-        .expect("b1");
-    thread::spawn_in(Parent::Group(g), Slice::Millis(2), move || measured(B2, start)).expect("b2");
-    thread::spawn_in(Parent::Group(g), Slice::Millis(4), move || measured(B3, start)).expect("b3");
+    thread::spawn_in(Parent::Group(g), Slice::Micros(1500), move || {
+        measured(B1, start)
+    })
+    .expect("b1");
+    thread::spawn_in(Parent::Group(g), Slice::Millis(2), move || {
+        measured(B2, start)
+    })
+    .expect("b2");
+    thread::spawn_in(Parent::Group(g), Slice::Millis(4), move || {
+        measured(B3, start)
+    })
+    .expect("b3");
     let spawned_by = rrkernel::now();
 
     rrkernel::sleep_until(start + MEASURE_TICKS);
@@ -153,7 +161,11 @@ fn main() {
     rprintln!("kernel: ticks {} switches {}", st.ticks, st.switches);
     let mut ok = true;
     if spawned_by >= start {
-        rprintln!("FAIL: spawning ran past the start tick ({} >= {})", spawned_by, start);
+        rprintln!(
+            "FAIL: spawning ran past the start tick ({} >= {})",
+            spawned_by,
+            start
+        );
         ok = false;
     }
     let quanta = [(B1, 3u32), (B2, 4), (B3, 8)];

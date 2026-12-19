@@ -39,13 +39,19 @@
 //! so the very first `bx 0xFFFFFFFD` lands in Rust at
 //! [`crate::trampoline::task_trampoline`].
 //!
+//! On hard-float targets (`*-eabihf`) the software part is `[R4..R11][EXC_RETURN]`, preceded by
+//! `S16..S31` for a task whose frame is an FP one.
+//!
 //! # FPU
-//! Lazy FPU stacking is **disabled** here (`FPCCR.ASPEN = LSPEN = 0`) and no
-//! S-registers are saved, so a task that uses hardware floating point must not
-//! run on this backend unless you extend `PendSV` with `vstmdb`/`vldmia` for
-//! S16–S31. `thumbv7m-none-eabi` (soft-float) is the recommended demo target.
-//! This is called out rather than hidden: a lazy-stacked FPU frame combined with
-//! a stack switch is the classic source of silent corruption.
+//! * **Soft-float targets** (`thumbv6m`, `thumbv7m`, `thumbv7em-none-eabi`, ...) never execute an
+//!   FP instruction, so there is no FP state to switch and `FPCCR` is not touched.
+//! * **Hard-float targets** (`thumbv7em-none-eabihf`, `thumbv8m.main-none-eabihf`) keep automatic
+//!   and lazy FP state preservation on, and `PendSV` saves S16–S31 plus the per-task EXC_RETURN
+//!   when the interrupted task's frame is an extended one, exactly like FreeRTOS's `ARM_CM4F`
+//!   port. The first FP instruction in `PendSV` (the `vstmdb`) makes the hardware finish the lazy
+//!   S0–S15 save into the outgoing task's frame, which is what keeps lazy stacking and a stack
+//!   switch from corrupting each other. An earlier revision disabled lazy stacking and saved no
+//!   S-registers at all, so two hard-float tasks silently shared one register file.
 
 use crate::config::{ConfigError, PlatformLimits, SchedulerConfig, Slice};
 use crate::tcb::{TaskControlBlock, KERNEL, TCB_FLAG_USE_MSP, TCB_SP_OFFSET};
@@ -65,12 +71,22 @@ const TRACE_EVERY: u64 = 0;
 
 const SHPR3: u32 = 0xE000_ED20; // SysTick + PendSV priorities
 const ICSR: u32 = 0xE000_ED04; // interrupt control/state (PENDSVSET)
+#[cfg(target_abi = "eabihf")]
 const FPCCR: u32 = 0xE000_EF34; // floating-point context control
 const DEMCR: u32 = 0xE000_EDFC; // debug exception/monitor control (TRCENA)
 const DWT_CTRL: u32 = 0xE000_1000;
 const DWT_CYCCNT: u32 = 0xE000_1004;
 
 const ICSR_PENDSVSET: u32 = 1 << 28;
+/// FPCCR: automatic FP state preservation on exception entry (CMSIS `FPU_FPCCR_ASPEN_Pos` 31).
+#[cfg(target_abi = "eabihf")]
+const FPCCR_ASPEN: u32 = 1 << 31;
+/// FPCCR: lazy FP state preservation (CMSIS `FPU_FPCCR_LSPEN_Pos` 30).
+#[cfg(target_abi = "eabihf")]
+const FPCCR_LSPEN: u32 = 1 << 30;
+/// EXC_RETURN: return to Thread mode, use PSP, basic (non-FP) frame.
+#[cfg(target_abi = "eabihf")]
+const EXC_RETURN_THREAD_PSP: u32 = 0xFFFF_FFFD;
 const SYST_CSR_ENABLE: u32 = 1 << 0;
 const SYST_CSR_TICKINT: u32 = 1 << 1;
 const SYST_CSR_CLKSOURCE: u32 = 1 << 2; // processor clock (1) vs external ref (0)
@@ -154,7 +170,12 @@ pub unsafe fn critical_enter() -> CriticalToken {
 /// `token` must come from the matching [`critical_enter`].
 pub unsafe fn critical_exit(token: CriticalToken) {
     if token & 1 == 0 {
-        asm!("cpsie i", options(nomem, nostack, preserves_flags));
+        // `isb`: lowering the execution priority with CPS is only guaranteed to be seen by
+        // instructions after an ISB (or an exception entry/return). Without it, a PendSV that a
+        // blocking call pended inside the section may be taken some instructions later on cores
+        // with deeper pipelines (M7, M33, M55, M85), and `parks_synchronously() == true` would be
+        // an implementation accident rather than an architectural guarantee.
+        asm!("cpsie i", "isb", options(nomem, nostack, preserves_flags));
     }
 }
 
@@ -193,7 +214,14 @@ pub unsafe extern "C" fn SysTick_Handler() {
     // forever, `sleep_ticks()` can never wake (its deadline sweep lives in `on_tick`),
     // `try_lock_for` never times out, and every `ticks > 0` invariant fails — while the
     // machine looks perfectly healthy, because the switches still happen.
+    //
+    // Inside a critical section: device interrupts outrank SysTick (see `start_timer`), and one
+    // that calls `spawn`, `wake` or `Signal::set` would otherwise edit the tree while this walk
+    // is half-way through it. Their own critical sections cannot stop that, because the handler
+    // they preempted holds none.
+    let g = crate::critical::enter();
     unsafe { crate::scheduler::on_tick() };
+    drop(g);
     // Temporary diagnostic, off unless TRACE_EVERY is set: report the tick through the
     // application log sink. If these lines stop while a sleeper waits, the tick is not running
     // while the CPU idles; if they keep coming while the sleeper stays asleep, the wake is what
@@ -293,6 +321,7 @@ pub fn idle_waits() -> u64 {
 /// `thumbv6m`-safe subset only: `mrs/msr`, `stmdb/ldmia`, `cmp`+`beq`, `lsls`,
 /// `wfi`, `bx` — no `it` blocks, no `cbz` (which is Thumb-2/ARMv7-M only), no
 /// Thumb-2-only forms.
+#[cfg(not(target_abi = "eabihf"))]
 #[no_mangle]
 #[unsafe(naked)]
 pub unsafe extern "C" fn PendSV_Handler() {
@@ -406,6 +435,79 @@ pub unsafe extern "C" fn PendSV_Handler() {
     );
 }
 
+/// `PendSV` for hard-float targets (`*-eabihf`): the same switch, plus the FPU context.
+///
+/// A hard-float image keeps floating-point values in S0-S31 across any instruction, so a switch
+/// that ignores them hands one task's floats to the next. The scheme is the standard one (it is
+/// what FreeRTOS's `ARM_CM4F` port does), and it rests on two hardware facts:
+///
+/// * the exception return value (EXC_RETURN, in LR on entry) says, in bit 4, whether the
+///   interrupted context had an active FP context: 0 means the hardware stacked an *extended*
+///   frame with room for S0-S15 + FPSCR, which lazy preservation fills in on the first FP
+///   instruction executed after entry;
+/// * S16-S31 are callee-saved and the hardware never stacks them.
+///
+/// So the software frame is `[R4-R11, EXC_RETURN]`, preceded by `S16-S31` only when bit 4 is 0.
+/// The `vstmdb` is itself the first FP instruction, which makes the hardware complete the lazy
+/// S0-S15 save into the *outgoing* task's frame before anything else can touch those registers.
+/// EXC_RETURN is saved per task and returned through on restore, so each task resumes with the
+/// frame type and the stack (bit 2: PSP or MSP) it was interrupted with; the interrupted stack is
+/// read from the same bit instead of from the TCB flag.
+///
+/// Thumb-2 only, which every hard-float Cortex-M has (ARMv7E-M, ARMv8-M Mainline).
+#[cfg(target_abi = "eabihf")]
+#[no_mangle]
+#[unsafe(naked)]
+pub unsafe extern "C" fn PendSV_Handler() {
+    core::arch::naked_asm!(
+        "ldr   r3, ={kernel}",
+        "ldr   r1, [r3]",
+        "cmp   r1, #0",
+        "beq   2f",
+        // r0 = the stack the hardware stacked the interrupted context on (EXC_RETURN bit 2).
+        "mrs   r0, psp",
+        "tst   lr, #4",
+        "bne   1f",
+        "mrs   r0, msp",
+        // Task 0 runs on MSP, which every handler preempting PendSV also uses: move MSP below
+        // the largest software frame (9 words + 16 S-registers = 100 bytes, 104 keeps 8-byte
+        // alignment) *before* writing it, so no interrupt can stack on top of it.
+        "sub   r2, r0, #104",
+        "msr   msp, r2",
+        "1:",
+        "tst   lr, #0x10",
+        "it    eq",
+        "vstmdbeq r0!, {{s16-s31}}",
+        "stmdb r0!, {{r4-r11, lr}}",
+        "str   r0, [r1, #{sp_off}]",
+        "2:",
+        "bl    {sched}",
+        "cmp   r0, #0",
+        "beq   4f",
+        "ldr   r1, [r0, #{sp_off}]",
+        "ldmia r1!, {{r4-r11, lr}}",
+        "tst   lr, #0x10",
+        "it    eq",
+        "vldmiaeq r1!, {{s16-s31}}",
+        // Resume on the stack the task was interrupted on. SysTick is not touched (see above).
+        "tst   lr, #4",
+        "ite   eq",
+        "msreq msp, r1",
+        "msrne psp, r1",
+        "isb",
+        "bx    lr",
+        // Nothing runnable: the same idle path as the soft-float handler. LR is reloaded from
+        // the chosen task's frame above, so the calls here may clobber it.
+        "4:",
+        "bl    {idle}",
+        "b     2b",
+        kernel = sym KERNEL,
+        sched = sym rrkernel_schedule_next,
+        idle = sym rrkernel_idle_wait,
+        sp_off = const TCB_SP_OFFSET,
+    );
+}
+
 // The vector table of a `cortex-m-rt` application (and of most device crates) names the
 // core exceptions *without* the `_Handler` suffix and installs a table of its own.
 // Without these two thunks such an application routes `SysTick` and `PendSV` to
@@ -449,9 +551,9 @@ PendSV:
 pub fn request_switch() {
     unsafe {
         wr(ICSR, ICSR_PENDSVSET);
-        // Ensure the store lands before the next instruction that could depend
-        // on it (documented requirement for PENDSVSET).
-        asm!("dsb", options(nomem, nostack, preserves_flags));
+        // DSB: the store reaches the NVIC. ISB: the pended exception is recognised before the
+        // next instruction, when interrupts are enabled (the same pair FreeRTOS's portYIELD uses).
+        asm!("dsb", "isb", options(nomem, nostack, preserves_flags));
     }
 }
 
@@ -507,23 +609,21 @@ pub fn plan_timer(cfg: &SchedulerConfig) -> Result<crate::arch::TimerPlan, Confi
 /// `scheduler::init_with`, before any task has been spawned.
 pub fn start_timer(plan: crate::arch::TimerPlan) -> Result<(), ConfigError> {
     unsafe {
-        // Disable the FPU's lazy stacking *before* any switch can happen: with
-        // ASPEN/LSPEN set, exception entry/exit would push/pop an FPU frame on
-        // whichever stack PSP happens to point at, which is exactly the wrong
-        // stack once PendSV starts switching stacks.
-        wr(FPCCR, rd(FPCCR) & !((1 << 31) | (1 << 30)));
+        // FPU context (hard-float targets only). `PendSV` saves S16-S31 for a task whose
+        // exception frame is an extended one, and the hardware stacks S0-S15 + FPSCR lazily
+        // into the space it reserved in that frame. Both need automatic and lazy state
+        // preservation on (ASPEN, LSPEN: the reset values, set here in case startup code
+        // cleared them). A soft-float image never executes an FP instruction, so it never gets
+        // an extended frame and the register is left alone - which also keeps cores that have
+        // no FPU at all (M0/M0+/M3) away from an address they do not implement.
+        #[cfg(target_abi = "eabihf")]
+        wr(FPCCR, rd(FPCCR) | FPCCR_ASPEN | FPCCR_LSPEN);
 
         wr(SYST_CSR, 0); // stop while we reprogram it
         wr(SYST_RVR, plan.slice_cycles - 1); // period = RVR + 1 cycles
         wr(SYST_CVR, 0); // clear counter + COUNTFLAG
 
-        // Priorities: PendSV lowest (so it never preempts another handler),
-        // SysTick just above it (so device IRQs still preempt the tick).
-        let mut shpr3 = rd(SHPR3);
-        shpr3 |= 0x00FF_0000; // PendSV  = 0xFF
-        shpr3 &= !0x00C0_0000; // SysTick = 0x40 (keeps the low bits clear)
-        shpr3 |= 0x0040_0000;
-        wr(SHPR3, shpr3);
+        set_exception_priorities();
 
         wr(
             SYST_CSR,
@@ -541,6 +641,32 @@ pub fn start_timer(plan: crate::arch::TimerPlan) -> Result<(), ConfigError> {
         asm!("dsb", options(nomem, nostack, preserves_flags));
     }
     Ok(())
+}
+
+/// PendSV at the lowest priority the core implements, SysTick one implemented level above it.
+///
+/// * **PendSV lowest** is a correctness requirement, not a preference. PendSV returns straight to
+///   Thread mode on another task's stack, so it must only ever run when no other handler is
+///   active; if it preempted a device ISR, that return would be an illegal exception return
+///   (an INVPC UsageFault on ARMv7-M, a HardFault on ARMv6-M) or would resume the wrong context.
+/// * **SysTick above PendSV** is required too: the idle loop sits *inside* PendSV, and only an
+///   exception that can preempt it can wake a sleeper. Being just above PendSV, it lets device
+///   interrupts run first; `SysTick_Handler` takes a critical section for its tree walk.
+///
+/// Field positions are those of CMSIS (`SCB->SHP[10]` = PendSV at 0xE000ED22, `SCB->SHP[11]` =
+/// SysTick at 0xE000ED23): bits 23:16 and 31:24 of SHPR3. An earlier revision wrote SysTick's
+/// value into bits 23:22 - inside the PendSV field - which left PendSV at 0x7F (priority 7 of 16
+/// on a 4-bit STM32, not the lowest) and SysTick at its reset value.
+///
+/// The number of implemented priority bits differs per chip (2 on ARMv6-M, 3 to 8 on ARMv7-M and
+/// ARMv8-M) and unimplemented low bits read as zero, so the levels are discovered by writing 0xFF
+/// and reading it back. SHPR3 is accessed as a whole word, which ARMv6-M requires.
+unsafe fn set_exception_priorities() {
+    wr(SHPR3, rd(SHPR3) | 0x00FF_0000); // PendSV = 0xFF, i.e. the lowest implemented level
+    let lowest = (rd(SHPR3) >> 16) & 0xFF;
+    let step = lowest & lowest.wrapping_neg(); // the least significant implemented bit
+    let systick = lowest.wrapping_sub(step) & 0xFF;
+    wr(SHPR3, (rd(SHPR3) & 0x00FF_FFFF) | (systick << 24));
 }
 
 /// Change the slice at run time: the counter is restarted, so the first slice
@@ -648,9 +774,13 @@ pub unsafe fn create_task(
         push(&mut sp, 0); // R1
         push(&mut sp, tcb as u32); // R0 = trampoline's argument (the TCB)
 
-        // --- software-saved frame (R4-R11), where `sp` ends up --------------
+        // --- software-saved frame, where `sp` ends up ------------------------
+        // Hard-float `PendSV` also keeps EXC_RETURN per task, just above R4-R11: a new task
+        // returns to Thread mode on PSP with a basic frame (no FP context yet).
+        #[cfg(target_abi = "eabihf")]
+        push(&mut sp, EXC_RETURN_THREAD_PSP);
         for _ in 0..8 {
-            push(&mut sp, 0);
+            push(&mut sp, 0); // R11..R4
         }
         (*tcb).sp = sp as *mut u8;
     }

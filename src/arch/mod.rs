@@ -72,25 +72,17 @@ compile_error!(
 // --- bare metal ------------------------------------------------------------
 
 // ARM Cortex-M (M-profile: thumbv6m, thumbv7m, thumbv8m.main, ...).
-#[cfg(all(not(feature = "std"), target_arch = "arm", target_feature = "mclass"))]
+#[cfg(all(not(feature = "std"), target_arch = "arm", rrkernel_mclass))]
 mod cortex_m;
-#[cfg(all(not(feature = "std"), target_arch = "arm", target_feature = "mclass"))]
+#[cfg(all(not(feature = "std"), target_arch = "arm", rrkernel_mclass))]
 pub use cortex_m::*;
 
 // ARM A/R profile (armv7a-none-eabi, armv7r-none-eabi, armv8r-none-eabihf, ...):
 // mode-based exception model with banked stack pointers, not the M-profile
 // NVIC/SysTick model.
-#[cfg(all(
-    not(feature = "std"),
-    target_arch = "arm",
-    not(target_feature = "mclass")
-))]
+#[cfg(all(not(feature = "std"), target_arch = "arm", not(rrkernel_mclass)))]
 mod arm_ar;
-#[cfg(all(
-    not(feature = "std"),
-    target_arch = "arm",
-    not(target_feature = "mclass")
-))]
+#[cfg(all(not(feature = "std"), target_arch = "arm", not(rrkernel_mclass)))]
 pub use arm_ar::*;
 
 // RISC-V 32-bit machine mode (riscv32imac, riscv32imc, riscv32i, ...).
