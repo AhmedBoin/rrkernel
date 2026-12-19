@@ -512,6 +512,10 @@ So you can write the inside of a group as if it owned the CPU.
 One deliberate exception: **sleep is real time.** `sleep_ms(5)` inside a group wakes after 5 real
 milliseconds, however often the group ran meanwhile.
 
+A child that sleeps, blocks or calls `yield_now()` hands the rest of its turn to the next child, and
+the group keeps its slot. The slot only ends early when no child is ready at all. The group then
+hands the CPU back and gets a full slot on its next visit.
+
 ### 5.6 Groups inside groups
 
 A group is just "another member" to the ring above it, so groups nest to any depth:
@@ -650,6 +654,10 @@ most of it the RTT terminal and text formatting rather than the kernel.
 \* Same port and same hardware parts (SysTick and PendSV exist on every Cortex-M), so expected to
 work, but not yet run on those exact chips. Only the memory map (`memory.x`) and the clock change
 per chip.
+
+**FPU.** Hard-float targets (`thumbv7em-none-eabihf`, `thumbv8m.main-none-eabihf`) save each task's
+FPU registers on every switch, so tasks can use `f32`/`f64` freely. This is checked by
+`examples/cortex-m-blackpill/src/bin/fpu.rs` (tested in QEMU on a Cortex-M4F, not yet on a board).
 
 ---
 
