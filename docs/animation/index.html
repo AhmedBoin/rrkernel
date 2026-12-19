@@ -51,7 +51,9 @@ html.export canvas{width:1920px;height:1080px}
 <main class="band">
   <div id="stage"><canvas id="cv" role="img" aria-label="Animated explainer of the rrkernel scheduler"></canvas></div>
   <div class="bar">
+    <button id="back" type="button" aria-label="Back 5 seconds">Back 5s</button>
     <button id="play" type="button" aria-label="Play">Play</button>
+    <button id="fwd" type="button" aria-label="Forward 5 seconds">Forward 5s</button>
     <input id="seek" type="range" min="0" max="1" step="0.01" value="0" aria-label="Position in the video">
     <span id="time">0:00 / 0:00</span>
     <select id="speed" aria-label="Playback speed">

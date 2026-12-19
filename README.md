@@ -4,9 +4,9 @@ rrkernel is a small preemptive kernel for microcontrollers, written in Rust. It 
 
 It is `no_std` and needs no heap. It runs on ARM Cortex-M (tested on a Blue Pill and a Black Pill), on 32 bit RISC-V and ARM Cortex-A/R (tested in QEMU), and on Windows or Linux for development.
 
-[![Preview of the rrkernel video](docs/animation/preview.gif)](docs/animation/rrkernel-explained.mp4)
+[![Preview of the rrkernel video](docs/animation/preview.gif)](https://ahmedboin.github.io/rrkernel/animation/)
 
-The preview shows a group thread whose time slots join into one timeline of its own. Click it for the full video (4:34). It walks through threads taking turns, adding threads while they run, groups, groups inside groups, sleep, idle, `yield_now` and the Cortex-M context switch. Every timeline in it is computed by a JavaScript copy of the scheduler, and the source is in [docs/animation](docs/animation).
+The preview shows a group thread whose time slots join into one timeline of its own. Click it to open the [full video](https://ahmedboin.github.io/rrkernel/animation/) (4:34) in a player where you can pause, go back and forward, slow it down and jump between chapters. It walks through threads taking turns, adding threads while they run, groups, groups inside groups, sleep, idle, `yield_now` and the Cortex-M context switch. Every timeline in it is computed by a JavaScript copy of the scheduler. The source and an MP4 copy are in [docs/animation](docs/animation).
 
 ## How it works
 
