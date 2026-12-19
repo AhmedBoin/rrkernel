@@ -23,16 +23,17 @@
 //!   sub   lr, lr, #4        ; LR_irq = interrupted PC
 //!   srsdb sp!, #0x13        ; push {PC, CPSR} onto the *task's* stack (SVC bank)
 //!   cps   #0x13             ; switch to SVC mode; SP is now the task's SP
-//!   push  {r0-r12}          ; the task's live general registers
-//!   sub   sp, sp, #4        ; keep the AAPCS 8-byte alignment
+//!   push  {r0-r12, lr}      ; the task's live general registers, and its LR
+//!   sub   sp, sp, #(0|4)+8  ; 8-byte-align SP for AAPCS; pad word 0 records the 0 or 4
 //!   ; tcb->sp = sp ; ask Rust for the next task ; sp = next->sp
-//!   add   sp, sp, #4
-//!   pop   {r0-r12}
+//!   add   sp, sp, #8+(0|4)
+//!   pop   {r0-r12, lr}
 //!   rfeia sp!               ; load PC/CPSR from the frame: return to the task
 //! ```
 //!
-//! Frame layout (low to high): `[pad][r0..r12][PC][CPSR]` = 16 words = 64 bytes,
-//! which is what makes `pop` + `rfeia` symmetric for both saving and restoring.
+//! Frame layout (low to high): `[adjust][pad][gap?][r0..r12][lr][PC][CPSR]` = 18 words =
+//! 72 bytes, plus the gap word when the task was interrupted with `SP` 4 mod 8. That is
+//! what makes `pop` + `rfeia` symmetric for both saving and restoring.
 //!
 //! # GIC and timer addresses are configuration, not hard-coded assumptions
 //! QEMU's `-M virt` (Cortex-A15) has a GICv2 at 0x0800_0000/0x0801_0000 and PPI 30
@@ -48,10 +49,12 @@ use core::ptr::{read_volatile, write_volatile};
 // Frame layout — load-bearing for the assembly
 // ---------------------------------------------------------------------------
 
-/// Frame layout, in bytes: `[pad(8)][r0..r12(52)][lr(4)][PC(4)][CPSR(4)]`.
+/// Frame layout, in bytes: `[pad(8)][r0..r12(52)][lr(4)][PC(4)][CPSR(4)]`. The IRQ
+/// entry may add a 4-byte gap after the pad to align `SP`; the offsets below are for the
+/// gap-free frame, which is the one [`create_task`] builds.
 pub const FRAME_SIZE: usize = 72;
-/// Where `tcb.sp` points (two alignment pad words, so the frame is 8-byte
-/// aligned both before the `pop` and after).
+/// Where `tcb.sp` points: two pad words, the first holding the alignment adjustment
+/// (0 or 4) that the restore adds back before the `pop`.
 pub const OFF_PAD: usize = 0;
 /// `r0`: for a fresh task this is the trampoline's argument (the TCB).
 pub const OFF_R0: usize = 8;
@@ -555,8 +558,15 @@ pub unsafe extern "C" fn rrkernel_irq_entry() {
         "cps   #{svc_mode}",
         // The task's live general registers, plus its own LR.
         "push  {{r0-r12, lr}}",
-        // Two pad words: keeps SP 8-byte aligned before and after the restore.
+        // AAPCS wants SP 8-byte aligned when Rust is called, but a task can be interrupted
+        // anywhere, where only 4-byte alignment is promised. Drop SP by its misalignment
+        // (0 or 4), then by the two pad words, and record the drop in the first pad word so
+        // the restore undoes exactly that.
+        "mov   r0, sp",
+        "and   r0, r0, #4",
+        "sub   sp, sp, r0",
         "sub   sp, sp, #8",
+        "str   r0, [sp]",
         // Publish SP into current_tcb (null before the very first switch).
         "ldr   r0, ={kernel}",
         "ldr   r1, [r0]",
@@ -572,7 +582,9 @@ pub unsafe extern "C" fn rrkernel_irq_entry() {
         "ldr   sp, [r0]",
         "bl    {after_switch}",
         // Restore the incoming frame and return from the exception.
+        "ldr   r0, [sp]",
         "add   sp, sp, #8",
+        "add   sp, sp, r0",
         "pop   {{r0-r12, lr}}",
         "rfeia sp!",
         // Nothing runnable: sleep until something interrupts, then re-check.
