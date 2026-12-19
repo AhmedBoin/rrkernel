@@ -464,9 +464,81 @@ pub unsafe fn critical_exit(token: CriticalToken) {
 // Vectors and the switch
 // ---------------------------------------------------------------------------
 
-// A trap we do not expect: the assembly parks on its own (`b .`), so there is nothing to do
-// here. Deliberately a plain comment, not a doc comment: as `///` it documented no item, and
-// `clippy::empty_line_after_doc_comments` flagged exactly that.
+/// Size of the stack the unexpected-trap report runs on. Measured on QEMU with a UART log
+/// sink: about 320 bytes deep in dev and release builds alike, so this leaves room for a
+/// heavier sink.
+const TRAP_STACK_BYTES: usize = 1024;
+
+/// The unexpected-trap report's own stack. The firmware never sets up `SP_und`/`SP_abt`, and
+/// the task's stack may be the very thing that faulted, so neither can be trusted.
+#[repr(C, align(8))]
+struct TrapStack(core::cell::UnsafeCell<[u8; TRAP_STACK_BYTES]>);
+// SAFETY: only `rrkernel_unexpected_trap` uses it, with both interrupt lines masked, and it
+// never returns.
+unsafe impl Sync for TrapStack {}
+static TRAP_STACK: TrapStack = TrapStack(core::cell::UnsafeCell::new([0; TRAP_STACK_BYTES]));
+
+// Fault status and address registers, for the report (same encodings on ARMv7-A and -R).
+mrc!(read_dfsr, "c5, c0, 0");
+mrc!(read_ifsr, "c5, c0, 1");
+mrc!(read_dfar, "c6, c0, 0");
+mrc!(read_ifar, "c6, c0, 2");
+
+/// A trap we do not expect (`r0` = the vector it came through). It used to spin silently,
+/// which looks exactly like a hang. Mask both interrupt lines, so no tick can switch away from
+/// the report, move to [`TRAP_STACK`], then report and park.
+#[no_mangle]
+#[unsafe(naked)]
+unsafe extern "C" fn rrkernel_unexpected_trap() {
+    core::arch::naked_asm!(
+        "cpsid if",
+        "mov   r1, lr",
+        "mrs   r2, spsr",
+        "ldr   sp, ={stack}",
+        "add   sp, sp, #{size}",
+        "bl    {report}",
+        stack = sym TRAP_STACK,
+        size = const TRAP_STACK_BYTES,
+        report = sym rrkernel_trap_report,
+    );
+}
+
+/// Say which trap fired, and where, through the log sink, then park, as the Cortex-M
+/// `HardFault` does. `lr` and `spsr` are the exception mode's own.
+unsafe extern "C" fn rrkernel_trap_report(vector: u32, lr: u32, spsr: u32) -> ! {
+    // LR is a fixed distance past the instruction that trapped: one instruction for undef and
+    // SVC (2 bytes in Thumb state), 4 for a prefetch abort, 8 for a data abort. For a vector
+    // the kernel never expects at all (reset, reserved), `PC` below is the raw LR.
+    let insn = if spsr & (1 << 5) != 0 { 2 } else { 4 };
+    let (what, back) = match vector {
+        1 => ("undefined instruction", insn),
+        2 => ("SVC", insn),
+        3 => ("prefetch abort", 4),
+        4 => ("data abort", 8),
+        _ => ("unexpected exception", 0),
+    };
+    crate::app_support::log_fmt(format_args!(
+        "!!! {} (vector {})  PC {:#010x} SPSR {:#010x}\r\n",
+        what,
+        vector,
+        lr.wrapping_sub(back),
+        spsr
+    ));
+    match vector {
+        3 => crate::app_support::log_fmt(format_args!(
+            "    IFSR {:#010x} IFAR {:#010x}\r\n",
+            read_ifsr(),
+            read_ifar()
+        )),
+        4 => crate::app_support::log_fmt(format_args!(
+            "    DFSR {:#010x} DFAR {:#010x}\r\n",
+            read_dfsr(),
+            read_dfar()
+        )),
+        _ => {}
+    }
+    crate::app_support::park()
+}
 
 /// Spurious / "no eligible pending interrupt" codes returned by `GICC_IAR`.
 ///
@@ -606,20 +678,31 @@ core::arch::global_asm!(
     .align 5
     .globl rrkernel_vectors
 rrkernel_vectors:
-    b   rrkernel_unexpected_trap
-    b   rrkernel_unexpected_trap
-    b   rrkernel_unexpected_trap
-    b   rrkernel_unexpected_trap
-    b   rrkernel_unexpected_trap
-    b   rrkernel_unexpected_trap
+    b   0f
+    b   1f
+    b   2f
+    b   3f
+    b   4f
+    b   5f
     b   rrkernel_irq_entry
     /* FIQ shares the handler: a secure CPU receives the tick here (group 0) and a
      * non-secure one on IRQ (group 1). The handler acknowledges through the GIC,
      * so it does not care which line it arrived on. */
     b   rrkernel_irq_entry
 
-    .globl rrkernel_unexpected_trap
-rrkernel_unexpected_trap:
+    /* Every other vector is a trap the kernel does not expect: tell the report which
+     * one it was. */
+0:  mov r0, #0
+    b   rrkernel_unexpected_trap
+1:  mov r0, #1
+    b   rrkernel_unexpected_trap
+2:  mov r0, #2
+    b   rrkernel_unexpected_trap
+3:  mov r0, #3
+    b   rrkernel_unexpected_trap
+4:  mov r0, #4
+    b   rrkernel_unexpected_trap
+5:  mov r0, #5
     b   rrkernel_unexpected_trap
 "#
 );
