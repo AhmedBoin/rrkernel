@@ -752,6 +752,8 @@
     $('chapters').innerHTML = scenes.map((sc, i) => `<button type="button" data-i="${i}" aria-current="false"><span>${mmss(sc.start)}</span>${sc.title}</button>`).join('');
     $('chapters').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) seek(scenes[+b.dataset.i].start + 0.01); });
     $('play').addEventListener('click', () => setPlaying(!playing));
+    $('back').addEventListener('click', () => seek(t - 5));
+    $('fwd').addEventListener('click', () => seek(t + 5));
     $('seek').addEventListener('input', (e) => seek(+e.target.value));
     $('speed').addEventListener('change', (e) => { speed = +e.target.value; });
     $('full').addEventListener('click', () => { const el = $('stage'); (document.fullscreenElement ? document.exitFullscreen() : el.requestFullscreen()).catch(() => {}); });
