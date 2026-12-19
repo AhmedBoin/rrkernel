@@ -19,14 +19,14 @@
 
 use rrkernel::arena::Arena;
 
-/// A 4 KiB region, large enough for the sizes used below.
-static mut REGION: [u8; 4096] = [0; 4096];
-
-/// An arena over `REGION`. Callers hold the "critical section" by virtue of being a
-/// single-threaded test.
+/// An arena over a 4 KiB region of its own, large enough for the sizes used below. Each call
+/// gets a fresh region because the test harness runs these tests on parallel threads: two arenas
+/// over one shared region overwrite each other's block headers. Each arena is used by one test
+/// thread only, which stands in for the kernel critical section.
 unsafe fn arena() -> Arena {
+    let region: &'static mut [u8; 4096] = Box::leak(Box::new([0; 4096]));
     let mut a = Arena::empty();
-    a.init(std::ptr::addr_of_mut!(REGION) as *mut u8, 4096);
+    a.init(region.as_mut_ptr(), region.len());
     a
 }
 
