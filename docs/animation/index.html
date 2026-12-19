@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rrkernel, animated</title>
+<meta name="claude:search" content="An animated, video-style explainer of the rrkernel real-time scheduler with play, pause, scrubbing and chapters. Moving timelines show threads taking turns on one timer, group threads whose slots join into a continuous timeline of their own, nested groups, threads inserted on the fly, sleep, yield, idle and the Cortex-M context switch. Dark control-room look with coloured thread blocks on a tick ruler.">
+<script>if (/[?&]export\b/.test(location.search)) document.documentElement.classList.add('export');</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#d5dbe0,#16191c);--ink:light-dark(#0b0d0f,#eef1f3);--panel:light-dark(#ffffff,#1f2428);--line:light-dark(#b4bdc4,#323b41);--dim:light-dark(#4a545c,#a3adb5);--red:#e8251a}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+.band{padding-block:clamp(20px,3.5vw,48px);padding-left:max(4vw,16px);padding-right:max(4vw,16px)}
+header.band{padding-bottom:12px}
+h1{font:600 clamp(32px,5vw,48px)/1.05 "Inter Tight",Inter,system-ui,sans-serif;margin:0 0 10px;max-width:1240px;margin-inline:auto}
+header p{max-width:1240px;margin:0 auto;font-size:17px;color:var(--dim)}
+header p span{display:block;max-width:70ch}
+main.band{padding-top:8px}
+#stage{max-width:1240px;margin:0 auto;background:#16191c;border-radius:14px;overflow:hidden;box-shadow:0 10px 30px rgba(0,0,0,.25)}
+canvas{display:block;width:100%;aspect-ratio:16/9;cursor:pointer}
+#stage:fullscreen{display:flex;align-items:center;justify-content:center;background:#000;border-radius:0}
+#stage:fullscreen canvas{width:auto;height:auto;max-width:100%;max-height:100vh}
+.bar{max-width:1240px;margin:12px auto 0;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+button,select{font:600 16px Inter,system-ui,sans-serif;min-height:44px;border-radius:10px;border:1px solid var(--line);background:var(--panel);color:var(--ink);padding:0 16px;cursor:pointer}
+#play{background:var(--red);border-color:var(--red);color:#fff;min-width:96px}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid var(--red);outline-offset:2px}
+#seek{flex:1 1 240px;accent-color:var(--red);height:44px;margin:0}
+#time{font-variant-numeric:tabular-nums;color:var(--dim);min-width:96px}
+#chapters{max-width:1240px;margin:18px auto 0;display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,230px),1fr));gap:8px}
+#chapters button{text-align:left;font-weight:500;padding:8px 14px;display:flex;gap:10px;align-items:center}
+#chapters button span{color:var(--dim);font-variant-numeric:tabular-nums;font-size:14px;flex:none}
+#chapters button[aria-current=true]{border-color:var(--red);box-shadow:inset 0 0 0 1px var(--red)}
+.note{max-width:1240px;margin:20px auto 0;font-size:15px;color:var(--dim)}
+.note span{display:block;max-width:80ch}
+html.export body{background:#16191c}
+html.export header,html.export .bar,html.export #chapters,html.export .note{display:none}
+html.export main.band{padding:0}
+html.export #stage{border-radius:0;max-width:none;width:1920px;box-shadow:none}
+html.export canvas{width:1920px;height:1080px}
+</style>
+</head>
+<body>
+<header class="band">
+  <h1>rrkernel, animated</h1>
+  <p><span>One timer drives every thread. Watch threads take turns, group threads join their slots into a continuous timeline of their own, groups nest inside groups, and threads get inserted, sleep, yield and wake, down to the Cortex-M context switch.</span></p>
+</header>
+<main class="band">
+  <div id="stage"><canvas id="cv" role="img" aria-label="Animated explainer of the rrkernel scheduler"></canvas></div>
+  <div class="bar">
+    <button id="play" type="button" aria-label="Play">Play</button>
+    <input id="seek" type="range" min="0" max="1" step="0.01" value="0" aria-label="Position in the video">
+    <span id="time">0:00 / 0:00</span>
+    <select id="speed" aria-label="Playback speed">
+      <option value="0.5">0.5×</option>
+      <option value="1" selected>1×</option>
+      <option value="1.5">1.5×</option>
+      <option value="2">2×</option>
+    </select>
+    <button id="full" type="button">Full screen</button>
+  </div>
+  <nav id="chapters" aria-label="Chapters"></nav>
+  <p class="note"><span>Every timeline here is computed as it plays by a JavaScript copy of the kernel’s scheduler, checked against the sequences in the kernel’s own unit tests. Space plays and pauses; the arrow keys jump 5 seconds.</span></p>
+</main>
+<script src="sim.js"></script>
+<script src="video.js"></script>
+</body>
+</html>
